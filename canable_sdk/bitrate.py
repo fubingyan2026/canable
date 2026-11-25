@@ -10,6 +10,25 @@ from functools import lru_cache
 
 
 @dataclass(frozen=True)
+class BitTiming:
+    """Timing accepted by the firmware, with the clock used to calculate it."""
+
+    clock_hz: int
+    brp: int
+    seg1: int
+    seg2: int
+    sjw: int
+
+    @property
+    def bitrate(self) -> float:
+        return self.clock_hz / (self.brp * (1 + self.seg1 + self.seg2))
+
+    @property
+    def sample_point(self) -> float:
+        return (1 + self.seg1) / (1 + self.seg1 + self.seg2)
+
+
+@dataclass(frozen=True)
 class TimingLimits:
     seg1_min: int = 1
     seg1_max: int = 256

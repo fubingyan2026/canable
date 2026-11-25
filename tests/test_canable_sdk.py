@@ -16,11 +16,12 @@ import usb.core
 from canable_sdk import CANFrame, CANableCommandError, ZDTCanable
 from canable_sdk.bitrate import TimingLimits
 from canable_sdk.constants import (
+    APP_UsbInOverflow, CAN_ID_Error, ERID_Controller_problem, ER1_Rx_Buffer_Overflow,
     ECHO_RxData, ELM_DevFlagProtocolElmue,
     ELM_ReqGetLastError, ELM_ReqSetBusLoadReport, ELM_ReqSetFilter,
     ERID_Bus_is_off, FIL_AcceptMask11bit, FIL_ClearAll, FRM_FDF,
     GS_DevFlagCAN_FD, GS_DevFlagBitTimingFD, GS_DevFlagListenOnly,
-    GS_DevFlagLoopback, GS_DevFlagOneShot, GS_ReqGetCapabilities,
+    GS_DevFlagLoopback, GS_DevFlagOneShot, GS_DevFlagTimestamp, GS_ReqGetCapabilities,
     GS_ReqGetCapabilitiesFD, GS_ReqGetDeviceVersion, GS_ReqSetBitTiming,
     GS_ReqSetBitTimingFD, GS_ReqSetDeviceMode, MSG_Busload, MSG_Error,
     MSG_RxFrame, MSG_TxEcho,
@@ -36,8 +37,11 @@ def rx_message(can_id=0x123, data=b'12345678', fd=False, timestamp=None):
     return bytes([len(body) + 2, MSG_RxFrame]) + body
 
 
-def error_message(err_id=0, byte1=0):
-    return struct.pack('<BBI', 14, MSG_Error, err_id) + bytes([0, byte1, 0, 0, 0, 0, 129, 129])
+def error_message(err_id=0, byte1=0, *, app_flags=0, timestamp=None):
+    body = struct.pack('<I8B', err_id, 0, byte1, 0, 0, 0, app_flags, 129, 129)
+    if timestamp is not None:
+        body += struct.pack('<I', timestamp)
+    return bytes([len(body) + 2, MSG_Error]) + body
 
 
 class FakeIn:
@@ -81,6 +85,7 @@ class FakeDevice:
 
     def __init__(self, legacy=False):
         self.legacy = legacy
+        self.timestamp_supported = True
         self.running = False
         self.nominal = None
         self.data = None
@@ -102,6 +107,8 @@ class FakeDevice:
                     raise usb.core.USBError('pipe', errno=32)
                 return b'' if self.short_feedback else bytes([self.feedback])
             feature = GS_DevFlagCAN_FD | GS_DevFlagBitTimingFD
+            if self.timestamp_supported:
+                feature |= GS_DevFlagTimestamp
             if not self.legacy:
                 feature |= ELM_DevFlagProtocolElmue
             nominal = (1, 256, 1, 128, 128, 1, 512, 1)
@@ -245,6 +252,20 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(self.device.nominal, expected[0])
         self.assertEqual(self.device.data, expected[1])
 
+    def test_report_rejection_leaves_can_stopped_and_allows_start_retry(self):
+        self.bus.set_bus_load_report(7)
+        self.start()
+        self.bus.stop()
+        self.device.reject[ELM_ReqSetBusLoadReport] = 50
+        with self.assertRaises(CANableCommandError):
+            self.bus.start()
+        self.assertFalse(self.device.running)
+        self.assertFalse(self.bus.running)
+        self.device.reject.clear()
+        self.bus.start()
+        self.assertTrue(self.bus.running)
+        self.assertEqual(self.device.interval, 7)
+
     def test_stop_start_discards_old_host_and_usb_frames(self):
         self.start()
         self.bus._parser.feed(rx_message(data=b'1')[:4])
@@ -276,7 +297,7 @@ class DriverTests(unittest.TestCase):
 
     def test_stall_is_cleared_before_recovery_without_resending(self):
         self.start(loopback=True, one_shot=True)
-        self.device.ep_out.failure = usb.core.USBError('pipe', errno=32)
+        self.device.ep_out.failure = usb.core.USBError('endpoint halted', error_code=-9)
         with self.assertLogs('canable_sdk', level='WARNING'), self.assertRaises(usb.core.USBError):
             self.bus.send(CANFrame(1, b'1'))
         self.assertEqual(self.device.ep_out.cleared, 1)
@@ -312,11 +333,17 @@ class DriverTests(unittest.TestCase):
         self.assertTrue(all(raw[7] == 0 for raw in self.device.ep_out.writes))
 
     def test_receive_waits_through_non_frame_messages(self):
+        self.bus.set_bus_load_report(1)
         self.start()
+        self.assertIsNone(self.bus.get_bus_load())
         self.device.ep_in.messages.put(bytes([3, MSG_Busload, 42]))
         self.device.ep_in.messages.put(rx_message(17))
         self.assertEqual(self.bus.receive(0.1).can_id, 17)
-        self.assertEqual(self.bus._parser.bus_load, 42)
+        self.assertEqual(self.bus.get_bus_load(), 42)
+        self.bus.set_bus_load_report(0)
+        self.assertIsNone(self.bus.get_bus_load())
+        self.bus.set_bus_load_report(1)
+        self.assertIsNone(self.bus.get_bus_load())
 
     def test_overflow_preserves_next_frame_and_tx_reservation(self):
         self.start()
@@ -324,11 +351,81 @@ class DriverTests(unittest.TestCase):
         self.bus._parser.feed(rx_message()[:5])
         called = []
         self.bus.on_overflow(lambda: called.append(True))
-        self.device.ep_in.messages.put(usb.core.USBError('overflow', errno=75))
+        self.device.ep_in.messages.put(usb.core.USBError('transfer failed', error_code=-8))
         self.device.ep_in.messages.put(rx_message(99))
         self.assertEqual(self.bus.receive(0.1).can_id, 99)
         self.assertEqual(called, [True])
         self.assertEqual(len(self.bus._parser._tx_frames), 1)
+
+    def test_firmware_overflow_still_delivers_error_frame_and_pending_data(self):
+        self.start()
+        status = []
+        self.bus.on_overflow(lambda: status.append(self.bus.read_error_register()))
+        self.device.ep_in.messages.put(error_message(app_flags=APP_UsbInOverflow) + rx_message(99))
+        self.assertIn('USB-OVERFLOW', self.bus.receive(0.1)._error_info)
+        self.assertEqual(len(status), 1)
+        self.assertIn('USB-OVERFLOW', status[0])
+        self.assertEqual(self.bus.receive(0).can_id, 99)
+
+    def test_libusb_distinguishes_timeout_and_disconnect(self):
+        self.start()
+        self.device.ep_in.messages.put(usb.core.USBError('read failed', error_code=-7))
+        self.assertIsNone(self.bus.receive(0))
+        failure = usb.core.USBError('timeout after device loss', error_code=-4, errno=110)
+        self.device.ep_in.messages.put(failure)
+        with self.assertRaises(usb.core.USBError) as raised:
+            self.bus.receive(0)
+        self.assertIs(raised.exception, failure)
+
+    def test_hardware_timestamps_for_elmue_data_echo_and_error(self):
+        self.start(fd=True, hardware_timestamp=True)
+        self.assertTrue(self.device.flags & GS_DevFlagTimestamp)
+        self.bus.send(CANFrame(1, bytes(12), fd=True))
+        marker = self.device.ep_out.writes[-1][7]
+        echo = struct.pack('<BBBI', 7, MSG_TxEcho, marker, 456)
+        self.device.ep_in.messages.put(rx_message(fd=True, timestamp=123) + echo
+                                       + error_message(timestamp=789))
+        self.assertAlmostEqual(self.bus.receive(0.1).timestamp, 0.000123)
+        tx = self.bus.receive(0.1)
+        self.assertTrue(tx.is_tx)
+        self.assertAlmostEqual(tx.timestamp, 0.000456)
+        error = self.bus.receive(0.1)
+        self.assertTrue(error.is_error)
+        self.assertAlmostEqual(error.timestamp, 0.000789)
+        self.bus.recover()
+        self.assertTrue(self.device.flags & GS_DevFlagTimestamp)
+        self.bus.stop()
+        self.bus.start(hardware_timestamp=False)
+        self.assertFalse(self.device.flags & GS_DevFlagTimestamp)
+        self.device.ep_in.messages.put(rx_message(99))
+        self.assertEqual(self.bus.receive(0.1).can_id, 99)
+
+    def test_legacy_timestamped_error_in_fd_mode_uses_classic_offset(self):
+        self.device.legacy = True
+        self.bus._init_device()
+        self.start(fd=True, hardware_timestamp=True)
+        report = bytearray(80)
+        struct.pack_into('<IIBBBB', report, 0, ECHO_RxData, CAN_ID_Error | ERID_Controller_problem,
+                         8, 0, 0, 0)
+        report[13] = ER1_Rx_Buffer_Overflow
+        struct.pack_into('<I', report, 20, 123)
+        called = []
+        self.bus.on_overflow(lambda: called.append(True))
+        self.device.ep_in.messages.put(report)
+        error = self.bus.receive(0.1)
+        self.assertIn('RX-OVERFLOW', error._error_info)
+        self.assertAlmostEqual(error.timestamp, 0.000123)
+        self.assertEqual(called, [True])
+
+    def test_hardware_timestamp_request_requires_advertised_capability(self):
+        self.device.timestamp_supported = False
+        self.bus._init_device()
+        self.bus.set_bitrate(500_000)
+        with self.assertRaisesRegex(RuntimeError, 'hardware timestamps'):
+            self.bus.start(hardware_timestamp=True)
+        self.assertFalse(self.device.running)
+        self.bus.start()
+        self.assertFalse(self.device.flags & GS_DevFlagTimestamp)
 
     def test_error_register_and_version(self):
         self.start()
@@ -361,6 +458,21 @@ class DriverTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.bus.start_listening()
         self.assertFalse(self.bus.running)
+
+    def test_listener_logs_consecutive_usb_failure_once_per_episode(self):
+        self.start()
+        received = threading.Event()
+        self.bus.on_receive(lambda frame: received.set())
+        with self.assertLogs('canable_sdk', level='WARNING') as logs:
+            self.bus.start_listening()
+            for _ in range(2):
+                received.clear()
+                for _ in range(3):
+                    self.device.ep_in.messages.put(usb.core.USBError('I/O error', errno=5))
+                self.device.ep_in.messages.put(rx_message())
+                self.assertTrue(received.wait(1))
+            self.bus.stop_listening()
+        self.assertEqual(sum('receive error:' in line for line in logs.output), 2)
 
     def test_listener_can_be_stopped_and_restarted_without_stopping_can(self):
         self.start()
@@ -460,6 +572,27 @@ class DriverTests(unittest.TestCase):
         self.bus.check_fd_support()
         self.assertEqual(self.bus._data_limits.seg1_max, 32)
         self.assertEqual(self.bus._data_limits.seg2_max, 16)
+
+    def test_reported_sample_points_use_firmware_clock_and_segment_limits(self):
+        self.assertIsNone(self.bus.get_bit_timing())
+        self.bus.set_bitrate(1_000_000, sample_point=0.80)
+        self.assertEqual(self.bus.get_bit_timing().sample_point, 0.80)
+        for target, actual in ((0.75, 0.75), (0.78125, 0.78125),
+                               (0.80, 0.8125), (0.84375, 0.84375)):
+            with self.subTest(target=target):
+                self.bus.set_data_bitrate(5_000_000, sample_point=target)
+                timing = self.bus.get_bit_timing(data_phase=True)
+                self.assertEqual(timing.bitrate, 5_000_000)
+                self.assertEqual(timing.sample_point, actual)
+                self.assertEqual(struct.unpack('<5I', self.device.data),
+                                 (0, timing.seg1, timing.seg2, timing.sjw, timing.brp))
+        self.bus.set_data_bitrate(8_000_000, sample_point=0.80)
+        self.assertEqual(self.bus.get_bit_timing(data_phase=True).sample_point, 0.50)
+        self.bus.fd_mode = True
+        self.bus.start()
+        self.bus.stop()
+        self.assertIsNone(self.bus.get_bit_timing())
+        self.assertIsNone(self.bus.get_bit_timing(data_phase=True))
 
     def test_open_failure_disposes_device_and_forwards_selector(self):
         self.bus.close()

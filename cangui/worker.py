@@ -8,10 +8,10 @@ from __future__ import annotations
 import logging
 import time
 from collections import deque
+from dataclasses import dataclass, replace
 from itertools import islice
 from typing import List, Optional
 
-import usb.core
 from PySide6.QtCore import Signal, QMutex, QMutexLocker, QObject, Slot
 
 from .i18n import _
@@ -19,6 +19,16 @@ from .i18n import _
 from canable_sdk import ZDTCanable, CANFrame
 
 logger = logging.getLogger("cangui.worker")
+IO_ERROR_REPORT_INTERVAL = 2.0
+IO_RECOVERY_GRACE = 1.0
+
+
+@dataclass
+class _IOFailure:
+    signature: tuple[type[Exception], str]
+    last_report: float
+    last_failure: float
+    suppressed: int = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -50,12 +60,21 @@ class CANWorker(QObject):
 
     # ---- 信号 ---- #
     state_changed = Signal(bool, str)      # connected, message
+    timing_configured = Signal(object, object)  # nominal and data-phase BitTiming
+    device_details = Signal(str, object)   # firmware version and optional board info
     error         = Signal(str)
     bus_stats     = Signal(float, int)     # load%, fps
     noack_warning = Signal(str)            # NO-ACK 提示
 
-    def __init__(self, parent: Optional[QObject] = None):
+    def __init__(self, parent: Optional[QObject] = None, *, device: Optional[dict] = None):
         super().__init__(parent)
+        self._device_selector = {}
+        if device is not None:
+            port = (device.get("bus"), device.get("address"))
+            if all(isinstance(part, int) and part >= 0 for part in port):
+                self._device_selector["port"] = port
+            elif device.get("serial"):
+                self._device_selector["serial"] = device["serial"]
         self._bus: Optional[ZDTCanable] = None
         self._connected = False
         self._running   = False
@@ -69,11 +88,13 @@ class CANWorker(QObject):
         self._last_error_notify = 0.0    # 上次错误帧通知时间
         self._error_count = 0            # 连续错误帧计数
         self._last_error_time = 0.0      # 上次错误帧时间
+        self._io_failures: dict[str, _IOFailure] = {}
         self._frame_buffer = deque(maxlen=10000)
         self._buffer_mutex = QMutex()
         self._last_dropped = 0      # 上次 take_batch 因上限丢弃的帧数
         # 发送队列：主线程放入，子线程在 run() 中取出执行
         self._send_queue: deque = deque()
+        self._latest_frames: dict[int, tuple[CANFrame, float]] = {}
         self._send_mutex = QMutex()
         # 升级任务：插件设置，worker 线程在 run() 循环中取出执行
         self._upgrade_task: Optional[object] = None
@@ -109,7 +130,7 @@ class CANWorker(QObject):
             return
         try:
             logger.info("打开设备: bitrate=%d fd=%s", self.bitrate, self.fd_mode)
-            self._bus = ZDTCanable()
+            self._bus = ZDTCanable(**self._device_selector)
             self._bus.open()
             self._bus.set_bitrate(self.bitrate, sample_point=self.sample_point)
 
@@ -117,6 +138,7 @@ class CANWorker(QObject):
             ver = self._bus.get_version()
             if ver:
                 logger.info("固件版本: %s", ver)
+            board = self._bus.get_board_info()
 
             # FD 模式设置
             if self.fd_mode:
@@ -137,6 +159,8 @@ class CANWorker(QObject):
                     logger.info("启用 FD 模式: data_bitrate=%s", self.data_bitrate)
 
             self._bus.start()
+            self.timing_configured.emit(self._bus.get_bit_timing(),
+                                        self._bus.get_bit_timing(data_phase=True))
             self._connected = True
             self._running   = True
             logger.info("CAN 控制器已启动")
@@ -152,6 +176,7 @@ class CANWorker(QObject):
             except Exception:
                 pass
             self.state_changed.emit(True, f"{_('Status.ConnectedAt')} {self.bitrate:,} bps")
+            self.device_details.emit(ver or "", board)
         except Exception as e:
             logger.exception("连接失败: %s", e)
             if self._bus is not None:
@@ -242,9 +267,18 @@ class CANWorker(QObject):
         with QMutexLocker(self._send_mutex):
             self._send_queue.append(frame)
 
+    def send_latest(self, frame: CANFrame, max_queue_age: float):
+        if self._connected:
+            with QMutexLocker(self._send_mutex):
+                self._latest_frames[id(frame)] = (frame, time.monotonic() + max_queue_age)
+
+    def cancel_latest(self, frame: CANFrame):
+        with QMutexLocker(self._send_mutex):
+            self._latest_frames.pop(id(frame), None)
+
     def _process_send_queue(self):
         """在 run() 循环中调用，从队列取出帧并实际发送（子线程上下文）。"""
-        if not self._send_queue:
+        if not self._send_queue and not self._latest_frames:
             return
         # 批量取出，减少锁竞争
         with QMutexLocker(self._send_mutex):
@@ -253,19 +287,52 @@ class CANWorker(QObject):
         for frame in pending:
             if not self._running or self._bus is None:
                 break
-            frame.is_tx = True
-            frame.timestamp = time.time()
-            try:
-                self._bus.send(frame)
-                with QMutexLocker(self._buffer_mutex):
-                    self._frame_buffer.append(frame)
-            except Exception as e:
-                if isinstance(e, usb.core.USBError):
-                    logger.warning("TX  USB 错误 (已自动恢复): %s", e)
-                    self.error.emit(_("Error.SendFailedRecover"))
-                else:
-                    self.error.emit(f"{_('Error.SendFailed')}: {e}")
-                    logger.warning("TX  失败 id=0x%X: %s", frame.can_id, e)
+            self._transmit(frame)
+        with QMutexLocker(self._send_mutex):
+            cyclic = tuple(self._latest_frames.values())
+            self._latest_frames.clear()
+        for frame, deadline in cyclic:
+            if not self._running or self._bus is None:
+                break
+            if time.monotonic() < deadline:
+                self._transmit(replace(frame))
+
+    def _transmit(self, frame: CANFrame):
+        frame.is_tx = True
+        frame.timestamp = time.time()
+        try:
+            self._bus.send(frame)
+        except Exception as error:
+            self._report_io_failure("TX", error, can_id=frame.can_id)
+            return
+        self._note_io_success("TX")
+        with QMutexLocker(self._buffer_mutex):
+            self._frame_buffer.append(frame)
+
+    def _report_io_failure(self, direction: str, error: Exception, *, can_id: int | None = None):
+        now = time.monotonic()
+        detail = str(error)
+        signature = (type(error), detail)
+        previous = self._io_failures.get(direction)
+        if previous is not None:
+            previous.last_failure = now
+            if previous.signature == signature or now - previous.last_report < IO_ERROR_REPORT_INTERVAL:
+                previous.suppressed += 1
+                return
+
+        target = direction if can_id is None else f"{direction} ID 0x{can_id:X}"
+        omitted = f"（已省略 {previous.suppressed} 条后续错误）" if previous and previous.suppressed else ""
+        logger.warning("%s 失败: %s%s", target, detail, omitted)
+        self._io_failures[direction] = _IOFailure(signature, now, now)
+        error_key = "Error.ReceiveError" if direction == "RX" else "Error.SendFailed"
+        self.error.emit(f"{_(error_key)}: {detail}")
+
+    def _note_io_success(self, direction: str):
+        failure = self._io_failures.get(direction)
+        # A single successful poll between failures does not end the error episode.
+        if failure is not None and time.monotonic() - failure.last_failure >= IO_RECOVERY_GRACE:
+            self._io_failures.pop(direction)
+            logger.info("%s 恢复（已省略 %d 条后续错误）", direction, failure.suppressed)
 
     # ---------- 主循环 ---------- #
     def set_upgrade_task(self, task) -> None:
@@ -296,12 +363,13 @@ class CANWorker(QObject):
 
             try:
                 frame = self._bus.receive(timeout=0.01)
-            except Exception as e:
+            except Exception as error:
                 if self._running:
-                    self.error.emit(f"{_('Error.ReceiveError')}: {e}")
-                    logger.warning("RX  失败: %s", e)
+                    self._report_io_failure("RX", error)
                 time.sleep(0.1)
                 continue
+            if self._running:
+                self._note_io_success("RX")
 
             now = time.time()
             if frame is not None:
@@ -374,6 +442,10 @@ class CANWorker(QObject):
                 pass
             self._bus = None
             logger.debug("USB bus closed")
+        for direction, failure in self._io_failures.items():
+            if failure.suppressed:
+                logger.info("%s 结束（已省略 %d 条后续错误）", direction, failure.suppressed)
+        self._io_failures.clear()
         self.state_changed.emit(False, _("Status.Disconnected"))
 
 

@@ -8,7 +8,7 @@ import logging
 import time
 from typing import Optional
 
-from PySide6.QtCore import Qt, QTimer, QThread, Slot, QMutexLocker, QSize
+from PySide6.QtCore import Qt, QTimer, QThread, Slot, QMutexLocker, QSignalBlocker, QSize
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut, QIcon
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QMenu, QApplication,
                                 QLabel, QComboBox, QPushButton, QSplitter, QFrame,
@@ -56,6 +56,17 @@ class MainWindow(QMainWindow):
 
     BITRATES = [10_000, 20_000, 50_000, 100_000, 125_000, 250_000,
                 333_000, 500_000, 800_000, 1_000_000]
+    # Saved settings use indices. Append to these lists to preserve them.
+    NOMINAL_SAMPLE_POINTS = (("Left.Sample87", 0.875), ("Left.Sample75", 0.75),
+                             ("Left.Sample67", 0.667), ("Left.Sample50", 0.50),
+                             ("Left.Sample80", 0.80), ("Left.Sample625", 0.625),
+                             ("Left.Sample70", 0.70), ("Left.Sample85", 0.85),
+                             ("Left.Sample90", 0.90))
+    DATA_SAMPLE_POINTS = (("Left.Sample75", 0.75), ("Left.Sample875", 0.875),
+                          ("Left.Sample67", 0.667), ("Left.Sample50", 0.50),
+                          ("Left.Sample625", 0.625), ("Left.Sample78125", 0.78125),
+                          ("Left.Sample80", 0.80), ("Left.Sample8125", 0.8125),
+                          ("Left.Sample84375", 0.84375))
 
     def __init__(self):
         super().__init__()
@@ -84,6 +95,11 @@ class MainWindow(QMainWindow):
         self._noack_timer.timeout.connect(self._clear_noack)
         self._connected_msg = ""
         self._settings = {}
+        self._active_device: Optional[dict] = None
+        self._device_details: Optional[tuple[str, Optional[dict]]] = None
+        self._data_sample_preference = 0.75
+        self._nominal_timing = None
+        self._data_timing = None
 
         # 批量帧刷新定时器（主线程）
         # 100ms 间隔：稳定性优先，支持 ~5000 fps 不丢帧（受 MAX_BATCH=1000 限制）
@@ -274,20 +290,16 @@ class MainWindow(QMainWindow):
         bf.addRow(self._lbl_data_bitrate, self.data_bitrate_combo)
 
         self.data_sample_combo = QComboBox()
-        self.data_sample_combo.addItem(_("Left.Sample75"), 0.75)
-        self.data_sample_combo.addItem(_("Left.Sample87"), 0.875)
-        self.data_sample_combo.addItem(_("Left.Sample67"), 0.667)
-        self.data_sample_combo.addItem(_("Left.Sample50"), 0.50)
+        for key, sample_point in self.DATA_SAMPLE_POINTS:
+            self.data_sample_combo.addItem(_(key), sample_point)
         self.data_sample_combo.setEnabled(False)
         self._lbl_data_sample = QLabel(_("Left.DataSamplePoint"))
         self._lbl_data_sample.setEnabled(False)
         bf.addRow(self._lbl_data_sample, self.data_sample_combo)
 
         self.sample_combo = QComboBox()
-        self.sample_combo.addItem(_("Left.Sample87"), 0.875)
-        self.sample_combo.addItem(_("Left.Sample75"), 0.75)
-        self.sample_combo.addItem(_("Left.Sample67"), 0.667)
-        self.sample_combo.addItem(_("Left.Sample50"), 0.50)
+        for key, sample_point in self.NOMINAL_SAMPLE_POINTS:
+            self.sample_combo.addItem(_(key), sample_point)
         self._lbl_sample = QLabel(_("Left.SamplePoint"))
         bf.addRow(self._lbl_sample, self.sample_combo)
         for label in (self._lbl_bitrate, self._lbl_canmode, self._lbl_data_bitrate,
@@ -307,6 +319,13 @@ class MainWindow(QMainWindow):
         self.device_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.device_list.setSpacing(0)
         dv.addWidget(self.device_list)
+        self._device_detail_label = QLabel()
+        self._device_detail_label.setTextFormat(Qt.PlainText)
+        self._device_detail_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._device_detail_label.setWordWrap(True)
+        self._device_detail_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._device_detail_label.hide()
+        dv.addWidget(self._device_detail_label)
         device_actions = QHBoxLayout()
         device_actions.setSpacing(8)
         self.scan_btn = QPushButton(_("Left.Scan"))
@@ -446,12 +465,8 @@ class MainWindow(QMainWindow):
         self.send_panel.request_send.connect(self._on_send_frame)
         # Filter → Worker
         self.filter_panel.filters_changed.connect(self._on_filters_changed)
-        # Bitrate change in side panel
-        self.bitrate_combo.currentIndexChanged.connect(self._on_bitrate_combo_changed)
-        # 采样点变化 → 重新下发位时序
-        self.sample_combo.currentIndexChanged.connect(self._on_sample_combo_changed)
         self.data_sample_combo.currentIndexChanged.connect(self._on_data_sample_combo_changed)
-        self.data_bitrate_combo.currentIndexChanged.connect(self._on_data_bitrate_combo_changed)
+        self.data_bitrate_combo.currentIndexChanged.connect(self._update_data_sample_state)
 
     # ------------------------------------------------------ 插件宿主辅助
     # 这些方法由 PluginContext / PluginHost 调用，避免插件直接操作内部控件
@@ -510,6 +525,8 @@ class MainWindow(QMainWindow):
     # ----------------------------------------------------------- 设备扫描
     @Slot()
     def _scan_devices(self, _retry: bool = False):
+        current_item = self.device_list.currentItem()
+        selected_dev = current_item.data(Qt.UserRole) if current_item is not None else None
         self.device_list.clear()
         self._fit_device_list()
         scan_error = None
@@ -522,9 +539,9 @@ class MainWindow(QMainWindow):
             logger.warning("扫描设备失败: %s", e)
 
         # 当前连接中的设备：即使枚举读不到（被占用/正在重枚举）也要能显示
-        connected_dev = self._connected_device_info()
-        if not devs and connected_dev is not None:
-            devs = [connected_dev]
+        connected_dev = self._active_device
+        if connected_dev is not None and not any(self._is_connected_dev(d, connected_dev) for d in devs):
+            devs = [*devs, connected_dev]
 
         if not devs and not _retry and scan_error is None and not self._connected:
             # 刚断开/刚上电时设备可能还在重枚举，250 ms 后自动重试一次
@@ -543,29 +560,43 @@ class MainWindow(QMainWindow):
             self._sync_connect_button()
             return
 
-        for d in devs:
-            name = f"{d.get('manufacturer', '')} {d.get('product', '')}".strip()
-            if not name:
-                name = _("Scan.GenericDevice")
-            extras = []
-            if d.get("serial"):
-                extras.append("S/N: %s" % d["serial"])
-            bus = d.get("bus")
-            addr = d.get("address")
-            if bus is not None or addr is not None:
-                extras.append(_("Scan.BusAddr").format(
-                    loc="%s:%s" % ("?" if bus is None else bus,
-                                   "?" if addr is None else addr)))
-            if self._is_connected_dev(d, connected_dev):
-                name = "%s %s" % (name, _("Scan.Connected"))
-            line2 = "  ".join(extras)
-            li = QListWidgetItem(name + ("\n" + line2 if line2 else ""))
+        selected_row = 0
+        preferred_dev = connected_dev if connected_dev is not None else selected_dev
+        for row, d in enumerate(devs):
+            if self._is_connected_dev(d, preferred_dev):
+                selected_row = row
+            li = QListWidgetItem()
             li.setData(Qt.UserRole, d)
-            li.setToolTip(name + ("\n" + "\n".join(extras) if extras else ""))
+            self._render_device_item(li, d)
             self.device_list.addItem(li)
         self._fit_device_list()
-        self.device_list.setCurrentRow(0)
+        self.device_list.setCurrentRow(selected_row)
         self._sync_connect_button()
+
+    def _render_device_item(self, item: QListWidgetItem, device: dict):
+        name = f"{device.get('manufacturer', '')} {device.get('product', '')}".strip()
+        if not name:
+            name = _("Scan.GenericDevice")
+        if self._is_connected_dev(device, self._active_device):
+            name = f"{name} {_('Scan.Connected')}"
+        extras = []
+        if device.get("serial"):
+            extras.append(f"S/N: {device['serial']}")
+        bus, address = device.get("bus"), device.get("address")
+        if bus is not None or address is not None:
+            loc = f"{'?' if bus is None else bus}:{'?' if address is None else address}"
+            extras.append(_("Scan.BusAddr").format(loc=loc))
+        item.setText("\n".join((name, "  ".join(extras))) if extras else name)
+        item.setToolTip("\n".join((name, *extras)))
+
+    def _refresh_device_items(self):
+        for row in range(self.device_list.count()):
+            item = self.device_list.item(row)
+            device = item.data(Qt.UserRole)
+            if device is not None:
+                self._render_device_item(item, device)
+            elif not (item.flags() & Qt.ItemIsEnabled):
+                item.setText(_("Left.NoDevice"))
 
     def _fit_device_list(self):
         """Show up to two devices without letting the list consume the sidebar."""
@@ -592,26 +623,6 @@ class MainWindow(QMainWindow):
         self.connect_btn.setIcon(icon_lib.make_icon("power", "#FFFFFF" if selectable else style.FG_DIM))
         self.connect_btn.setEnabled(selectable)
 
-    def _connected_device_info(self) -> Optional[dict]:
-        """由当前已打开的 SDK 句柄构造一条设备信息；未连接返回 None。"""
-        if not self._connected or self._worker is None:
-            return None
-        bus = getattr(self._worker, "_bus", None)
-        if bus is None:
-            return None
-        return {
-            "backend": "elmue",
-            "vid": getattr(bus, "vid", None),
-            "pid": getattr(bus, "pid", None),
-            "manufacturer": "",
-            "product": "",
-            "serial": getattr(bus, "serial", None) or "",
-            "path": None,
-            "bus": None,
-            "address": None,
-            "strings_ok": False,
-        }
-
     @staticmethod
     def _is_connected_dev(dev: dict, connected: Optional[dict]) -> bool:
         if connected is None:
@@ -620,39 +631,80 @@ class MainWindow(QMainWindow):
             return False
         if dev.get("pid") != connected.get("pid"):
             return False
-        ser = connected.get("serial")
-        if ser and dev.get("serial"):
-            return str(ser) == str(dev["serial"])
-        return True
+        port = (dev.get("bus"), dev.get("address"))
+        connected_port = (connected.get("bus"), connected.get("address"))
+        if None not in port and None not in connected_port:
+            return port == connected_port
+        serial = connected.get("serial")
+        if serial and dev.get("serial"):
+            return str(serial) == str(dev["serial"])
+        return dev == connected
+
+    @Slot(str, object)
+    def _on_device_details(self, version: str, board: Optional[dict]):
+        if self._connected and self.sender() is self._worker:
+            self._device_details = (version, board)
+            self._refresh_device_details()
+
+    def _refresh_device_details(self):
+        item = self.device_list.currentItem()
+        selected_device = item.data(Qt.UserRole) if item is not None else None
+        if (self._device_details is None or selected_device is None
+                or not self._is_connected_dev(selected_device, self._active_device)):
+            self._device_detail_label.clear()
+            self._device_detail_label.hide()
+            return
+        version, board = self._device_details
+        lines = [_("Scan.Firmware").format(version=version) if version else _("Scan.FirmwareUnavailable")]
+        if board:
+            if board.get("board_name"):
+                lines.append(_("Scan.Board").format(name=board["board_name"]))
+            if board.get("mcu_name"):
+                name = board["mcu_name"]
+                if board.get("mcu_device_id"):
+                    name = f"{name} ({board['mcu_device_id']})"
+                lines.append(_("Scan.MCU").format(name=name))
+        self._device_detail_label.setText("\n".join(lines))
+        self._device_detail_label.show()
 
     @Slot()
     def _on_device_selection_changed(self):
+        self._refresh_device_details()
         if self._connected:
             return
         self._sync_connect_button()
     # ----------------------------------------------------------- CAN FD
     @Slot(bool)
     def _on_fd_toggle(self, enabled: bool):
-        self.data_bitrate_combo.setEnabled(enabled)
-        self._lbl_data_bitrate.setEnabled(enabled)
         self._update_data_sample_state()
         # 通知 send 面板更新 DLC 范围
         self.send_panel.set_fd_mode(enabled)
 
     def _update_data_sample_state(self):
-        """8Mbps 数据段固件强制 50% 采样点，此时禁用采样点下拉框。"""
         is_8m = self.data_bitrate_combo.currentData() == 8_000_000
         fd_on = self.fd_chk.isChecked()
-        enabled = fd_on and not is_8m
-        self.data_sample_combo.setEnabled(enabled)
-        self._lbl_data_sample.setEnabled(enabled)
-        if is_8m and self.data_sample_combo.currentData() != 0.50:
-            # 切到 50% 选项（静默，避免触发重复下发）
-            self.data_sample_combo.blockSignals(True)
-            idx = self.data_sample_combo.findData(0.50)
-            if idx >= 0:
-                self.data_sample_combo.setCurrentIndex(idx)
-            self.data_sample_combo.blockSignals(False)
+        self.data_bitrate_combo.setEnabled(fd_on and not self._connected)
+        self._lbl_data_bitrate.setEnabled(fd_on)
+        self.data_sample_combo.setEnabled(fd_on and not self._connected and not is_8m)
+        self._lbl_data_sample.setEnabled(fd_on)
+        target = 0.50 if is_8m else self._data_sample_preference
+        with QSignalBlocker(self.data_sample_combo):
+            self.data_sample_combo.setCurrentIndex(self.data_sample_combo.findData(target))
+        self._refresh_sample_tooltips()
+
+    def _refresh_sample_tooltips(self):
+        nominal = _("Left.SampleTarget")
+        data = (_("Left.SampleAt8M") if self.data_bitrate_combo.currentData() == 8_000_000
+                else nominal)
+        for combo, label, timing, hint in (
+            (self.sample_combo, self._lbl_sample, self._nominal_timing, nominal),
+            (self.data_sample_combo, self._lbl_data_sample, self._data_timing, data),
+        ):
+            if timing is not None:
+                hint = _("Left.SampleActual").format(sample=timing.sample_point * 100,
+                                                     bitrate=timing.bitrate)
+            combo.setToolTip(hint)
+            label.setToolTip(hint)
 
     # ----------------------------------------------------------- 连接
     @Slot()
@@ -679,7 +731,9 @@ class MainWindow(QMainWindow):
                 self._worker_thread.wait(500)
             self._worker_thread = None
         # 注意：worker 不能有 parent，否则 moveToThread 会被拒绝
-        self._worker = CANWorker()
+        item = self.device_list.currentItem()
+        self._active_device = item.data(Qt.UserRole) if item is not None else None
+        self._worker = CANWorker(device=self._active_device)
         self._worker.bitrate = self.bitrate_combo.currentData()
         self._worker.sample_point = self.sample_combo.currentData()
         self._worker.data_sample_point = self.data_sample_combo.currentData()
@@ -691,6 +745,8 @@ class MainWindow(QMainWindow):
                     getattr(self._worker, 'data_bitrate', None))
         # 使用 _batch_timer 100ms 批量刷新，不连接逐帧 frame_received 信号
         self._worker.state_changed.connect(self._on_state_changed)
+        self._worker.timing_configured.connect(self._on_timing_configured)
+        self._worker.device_details.connect(self._on_device_details)
         self._worker.error.connect(self._on_error)
         self._worker.bus_stats.connect(self._on_bus_stats)
         self._worker.noack_warning.connect(self._on_noack_warning)
@@ -707,8 +763,8 @@ class MainWindow(QMainWindow):
         self._worker_thread.started.connect(self._worker_thread.quit)
         # 线程结束时清理
         self._worker_thread.finished.connect(self._on_worker_thread_finished)
-        self._worker_thread.start()
         self._update_connect_ui(True, _("Status.Connecting"))
+        self._worker_thread.start()
 
     def _disconnect(self):
         if self._worker is None:
@@ -719,6 +775,8 @@ class MainWindow(QMainWindow):
         # 断开所有信号，防止后台清理时的回调干扰 UI
         try:
             worker.state_changed.disconnect()
+            worker.timing_configured.disconnect()
+            worker.device_details.disconnect()
             worker.error.disconnect()
             worker.bus_stats.disconnect()
             worker.noack_warning.disconnect()
@@ -746,6 +804,12 @@ class MainWindow(QMainWindow):
         self._connected = connected
         if connected:
             self._connected_msg = msg
+        else:
+            self._nominal_timing = self._data_timing = None
+            self._active_device = None
+            self._device_details = None
+            self._refresh_device_details()
+        self._refresh_device_items()
         self.status_label.setText(msg)
         self.status_label.setProperty("connected", connected)
         # 重新应用属性样式
@@ -759,6 +823,9 @@ class MainWindow(QMainWindow):
             item = self.device_list.currentItem()
             self.connect_btn.setEnabled(item is not None and bool(item.flags() & Qt.ItemIsEnabled))
         self.bitrate_combo.setEnabled(not connected)
+        self.sample_combo.setEnabled(not connected)
+        self.fd_chk.setEnabled(not connected)
+        self._update_data_sample_state()
         self.bitrate_label.setText(f"{self.bitrate_combo.currentData():,} {_('Left.BPS')}" if connected else f"— {_('Left.BPS')}")
         # 同步连接状态到发送面板：未连接时禁止启动周期发送。
         # 放在 _update_connect_ui 而非 _on_state_changed，确保主动 _disconnect()
@@ -839,34 +906,16 @@ class MainWindow(QMainWindow):
 
 
 
-    def _on_bitrate_combo_changed(self, idx: int):
-        br = self.bitrate_combo.itemData(idx)
-        if br is None: return
-        if self._worker is not None:
-            self._worker.set_bitrate_slot(br)
-
-    @Slot(int)
-    def _on_sample_combo_changed(self, idx: int):
-        if self._worker is not None:
-            self._worker.sample_point = self.sample_combo.currentData()
-            if self._connected:
-                self._worker.set_bitrate_slot(self.bitrate_combo.currentData())
+    @Slot(object, object)
+    def _on_timing_configured(self, nominal, data):
+        if self._connected and self.sender() is self._worker:
+            self._nominal_timing, self._data_timing = nominal, data
+            self._refresh_sample_tooltips()
 
     @Slot(int)
     def _on_data_sample_combo_changed(self, idx: int):
-        if self._worker is not None:
-            self._worker.data_sample_point = self.data_sample_combo.currentData()
-            if self._connected:
-                self._worker.set_data_bitrate_slot(self.data_bitrate_combo.currentData())
-
-    @Slot(int)
-    def _on_data_bitrate_combo_changed(self, idx: int):
-        # 8Mbps 时采样点强制 50%（固件要求），先更新下拉框状态再下发
-        self._update_data_sample_state()
-        if self._worker is not None:
-            self._worker.data_sample_point = self.data_sample_combo.currentData()
-            if self._connected:
-                self._worker.set_data_bitrate_slot(self.data_bitrate_combo.currentData())
+        if idx >= 0 and self.data_bitrate_combo.currentData() != 8_000_000:
+            self._data_sample_preference = self.data_sample_combo.itemData(idx)
 
     @Slot(list)
     def _on_filters_changed(self, filters):
@@ -971,9 +1020,10 @@ class MainWindow(QMainWindow):
         idx = self.data_bitrate_combo.findData(data_br)
         if idx >= 0:
             self.data_bitrate_combo.setCurrentIndex(idx)
-        self.sample_combo.setCurrentIndex(s.get("sample_point", 0))
-        self.data_sample_combo.setCurrentIndex(s.get("data_sample_point", 0))
-        # 同步 8Mbps 采样点强制 50% 的 UI 状态（覆盖上方恢复的非法值）
+        if (type(index := s.get("sample_point")) is int and 0 <= index < self.sample_combo.count()):
+            self.sample_combo.setCurrentIndex(index)
+        if (type(index := s.get("data_sample_point")) is int and 0 <= index < self.data_sample_combo.count()):
+            self._data_sample_preference = self.data_sample_combo.itemData(index)
         self._update_data_sample_state()
         self.trace_panel.autoscroll_chk.setChecked(s.get("autoscroll", True))
         if s.get("collapse", False):
@@ -1076,6 +1126,7 @@ class MainWindow(QMainWindow):
         # group boxes
         self._bus_box.setTitle(_("Left.Bus"))
         self._dev_box.setTitle(_("Left.Devices"))
+        self._refresh_device_details()
         self.scan_btn.setText(_("Left.Scan"))
         self.connect_btn.setText(_("Left.Disconnect") if self._connected else _("Left.ConnectDevice"))
         # form labels
@@ -1109,14 +1160,12 @@ class MainWindow(QMainWindow):
             self.filter_panel.refresh_language()
         # refresh device list text
         if hasattr(self, "device_list"):
-            if self.device_list.count() == 1:
-                item = self.device_list.item(0)
-                if item and not (item.flags() & Qt.ItemIsEnabled):
-                    item.setText(_("Left.NoDevice"))
-            elif self.device_list.count() == 0:
+            if self.device_list.count() == 0:
                 item = QListWidgetItem(_("Left.NoDevice"))
                 item.setFlags(item.flags() & ~Qt.ItemIsEnabled)
                 self.device_list.addItem(item)
+            else:
+                self._refresh_device_items()
         # refresh combo items — blockSignals 避免触发 currentIndexChanged 改波特率
         if hasattr(self, "bitrate_combo"):
             bps = _("Left.BPS")
@@ -1138,32 +1187,10 @@ class MainWindow(QMainWindow):
             if current_data:
                 self.data_bitrate_combo.setCurrentIndex(self.data_bitrate_combo.findData(current_data))
             self.data_bitrate_combo.blockSignals(False)
-        # refresh sample combo
-        if hasattr(self, "sample_combo"):
-            current_text = self.sample_combo.currentText()
-            self.sample_combo.blockSignals(True)
-            self.sample_combo.clear()
-            self.sample_combo.addItem(_("Left.Sample87"), 0.875)
-            self.sample_combo.addItem(_("Left.Sample75"), 0.75)
-            self.sample_combo.addItem(_("Left.Sample67"), 0.667)
-            self.sample_combo.addItem(_("Left.Sample50"), 0.50)
-            idx = self.sample_combo.findText(current_text)
-            if idx >= 0:
-                self.sample_combo.setCurrentIndex(idx)
-            self.sample_combo.blockSignals(False)
-        if hasattr(self, "data_sample_combo"):
-            current_text = self.data_sample_combo.currentText()
-            self.data_sample_combo.blockSignals(True)
-            self.data_sample_combo.clear()
-            self.data_sample_combo.addItem(_("Left.Sample75"), 0.75)
-            self.data_sample_combo.addItem(_("Left.Sample87"), 0.875)
-            self.data_sample_combo.addItem(_("Left.Sample67"), 0.667)
-            self.data_sample_combo.addItem(_("Left.Sample50"), 0.50)
-            idx = self.data_sample_combo.findText(current_text)
-            if idx >= 0:
-                self.data_sample_combo.setCurrentIndex(idx)
-            self.data_sample_combo.blockSignals(False)
-        # 语言切换重建下拉框后，同步 8Mbps 强制 50% 的 UI 状态
+        for combo, points in ((self.sample_combo, self.NOMINAL_SAMPLE_POINTS),
+                              (self.data_sample_combo, self.DATA_SAMPLE_POINTS)):
+            for index, (key, _sample_point) in enumerate(points):
+                combo.setItemText(index, _(key))
         self._update_data_sample_state()
         self._fit_device_list()
         # 通知插件刷新语言
@@ -1179,7 +1206,7 @@ class MainWindow(QMainWindow):
         self._set("fd_mode", self.fd_chk.isChecked())
         self._set("data_bitrate", self.data_bitrate_combo.currentData())
         self._set("sample_point", self.sample_combo.currentIndex())
-        self._set("data_sample_point", self.data_sample_combo.currentIndex())
+        self._set("data_sample_point", self.data_sample_combo.findData(self._data_sample_preference))
         self._set("autoscroll", self.trace_panel.autoscroll_chk.isChecked())
         self._set("collapse", self.trace_panel.collapse_chk.isChecked())
         self._set("paused", self.trace_panel.pause_btn.isChecked())

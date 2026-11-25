@@ -56,7 +56,7 @@ class ProtocolTests(unittest.TestCase):
     def test_bad_status_flags_and_payloads_are_ignored(self):
         frame = heartbeat()
         invalid = [replace(frame, **flags) for flags in (
-            {'can_id': 0x220}, {'extended': True}, {'fd': False}, {'brs': True},
+            {'can_id': 0x220}, {'extended': True}, {'brs': True},
             {'rtr': True}, {'is_tx': True}, {'_error_info': 'bus error'})]
         invalid += [replace(frame, data=data) for data in (
             b'', bytes(7), bytes(9), b'\x02' + frame.data[1:],
@@ -137,7 +137,7 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(self.ctx.frames, [P.build_light_control(600), P.build_light_control(0)])
 
     def test_invalid_bus_configuration_never_sends(self):
-        for config in ({'connected': False}, {'fd': False}, {'bitrate': 500000}):
+        for config in ({'connected': False}, {'bitrate': 500000}):
             with self.subTest(config=config):
                 old = {key: getattr(self.ctx, key) for key in config}
                 for key, value in config.items(): setattr(self.ctx, key, value)
@@ -145,6 +145,20 @@ class PanelTests(unittest.TestCase):
                 self.panel._query_status()
                 self.assertFalse(self.ctx.frames)
                 for key, value in old.items(): setattr(self.ctx, key, value)
+
+    def test_classical_can_query_and_setting(self):
+        self.ctx.fd = False
+        self.plugin.on_connect()
+        self.panel._query_btn.click()
+        self.assertEqual(self.ctx.frames, [replace(P.build_status_query(), fd=False)])
+        self.plugin.on_frames([replace(heartbeat(), fd=False)])
+        self.assertEqual(self.panel._accepted.text(), '50.0%')
+        self.panel._off.click()
+        self.assertEqual(self.ctx.frames[-1], replace(P.build_light_control(0), fd=False))
+        self.assertIsNone(self.panel._request_sent_at)
+        self.panel._query_btn.click()
+        self.plugin.on_frames([replace(heartbeat(0), fd=False)])
+        self.assertEqual(self.panel._accepted.text(), '0.0%')
 
     def test_manual_query_and_snapshot_age(self):
         with patch('plugins.fill_light.widget.time.monotonic', return_value=10):
@@ -161,21 +175,24 @@ class PanelTests(unittest.TestCase):
             self.assertEqual(self.panel._accepted.text(), '50.0%')
             self.assertEqual(len(self.ctx.frames), 1)
 
-    def test_adjustment_replies_match_mismatch_and_timeout(self):
+    def test_adjustment_does_not_start_a_query(self):
         with patch('plugins.fill_light.widget.time.monotonic', return_value=10):
             self.panel._apply_btn.click()
-            self.assertIsNotNone(self.panel._pending_level)
+            self.assertEqual(self.ctx.frames, [P.build_light_control(500)])
+            self.assertIsNone(self.panel._request_sent_at)
             self.plugin.on_frames([heartbeat(250)])
-            self.assertEqual(self.panel._message_key, 'FillLight.Mismatch')
-            self.panel._apply_btn.click()
-            self.plugin.on_frames([heartbeat(500)])
-            self.assertEqual(self.panel._message_key, 'FillLight.Matched')
+            self.assertIsNone(self.panel._last_rx)
         with patch('plugins.fill_light.widget.time.monotonic', return_value=12):
-            self.panel._apply()
+            self.panel._refresh_status()
+            self.assertEqual(self.panel._message_key, 'FillLight.SetQueued')
+            self.assertEqual(self.panel._connection.text(), i18n._('FillLight.Unknown'))
+
+    def test_query_timeout_and_retry(self):
+        with patch('plugins.fill_light.widget.time.monotonic', return_value=12):
+            self.panel._query_btn.click()
         with patch('plugins.fill_light.widget.time.monotonic', return_value=13.5):
             self.panel._refresh_status()
-            self.assertEqual(self.panel._message_key, 'FillLight.Timeout')
-            self.assertIsNone(self.panel._pending_level)
+            self.assertIsNone(self.panel._request_sent_at)
             self.assertEqual(self.panel._accepted.text(), i18n._('FillLight.NoData'))
             self.assertEqual(self.panel._connection.text(), i18n._('FillLight.QueryTimeout'))
             self.panel._query_btn.click()

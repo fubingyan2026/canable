@@ -106,6 +106,8 @@ BUS_StatusPassive = 0x20
 BUS_StatusOff     = 0x30
 
 # --- Error byte 1 flags (eErrFlagsByte1) ---
+ER1_Rx_Buffer_Overflow       = 0x01  # Legacy only
+ER1_Tx_Buffer_Overflow       = 0x02  # Legacy only
 ER1_Rx_Errors_at_warning_level = 0x04
 ER1_Tx_Errors_at_warning_level = 0x08
 ER1_Rx_Passive_status_reached  = 0x10

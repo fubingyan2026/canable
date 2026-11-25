@@ -221,11 +221,15 @@ Icons are embedded SVG templates in `cangui/icons.py` using `{color}` placeholde
 
 `MainWindow` persists state to `settings.json` (in the exe directory) with a 2-second debounce timer. Settings include bitrate, FD mode, data bitrate, sample point, autoscroll, collapse, language, filters, window geometry, dock layout (including floating dock geometry), splitter sizes, header state, active center tab, and plugin state (`plugin.active_list`, `plugin.<name>.*`). Panels read/write settings via `MainWindow._get()`/`MainWindow._set()`.
 
+Plugins must save user-editable parameters and relevant selections through `PluginContext.get_setting()` and `set_setting()` under `<plugin_name>.*`. Save parameter changes as they are committed and restore them when the plugin reopens or the application restarts. Use stable identifiers for selections, validate stored values against the available options and field limits, and keep device-specific drafts scoped to their device or axis.
+
+Restore settings through a UI-only path and suppress any command-producing signals during restoration. Connection state, motor enable state, running timers, pending requests, and live readbacks belong to the current session. Sending CAN frames, starting motion or periodic transmission, and writing device parameters require an explicit user action after restoration.
+
 ### CAN FD requirements
 
 - `fd_mode` must be set **before** `start()`
 - Data bitrate must be higher than nominal bitrate for BRS to work
-- Data phase timing has hardware limits: TSEG1≤15, TSEG2≤15, SJW≤15 (STM32G4)
+- Query Candlelight bit timing capabilities before calculating data-phase timing. The bundled STM32G431 firmware reports TSEG1≤32, TSEG2≤16, SJW≤16 and BRP≤32. The SDK retains its conservative fallback for older firmware that lacks extended timing capabilities.
 
 ### PyInstaller packaging
 

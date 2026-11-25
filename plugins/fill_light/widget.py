@@ -1,4 +1,4 @@
-"""Native Qt controls for claw_ctrl fill-light protocol V1.3."""
+"""Native Qt controls for claw_ctrl fill-light protocol V1.5."""
 from __future__ import annotations
 
 import time
@@ -20,7 +20,6 @@ class FillLightPanel(QWidget):
         self._ctx = ctx
         self._status = None
         self._last_rx = None
-        self._pending_level = None
         self._request_sent_at = None
         self._request_timed_out = False
         self._message_key = 'FillLight.Ready'
@@ -137,8 +136,7 @@ class FillLightPanel(QWidget):
             self._debounce.stop()
 
     def _ready(self):
-        return (self._ctx.is_connected() and self._ctx.is_fd_mode()
-                and self._ctx.get_bitrate() == P.BITRATE)
+        return self._ctx.is_connected() and self._ctx.get_bitrate() == P.BITRATE
 
     def _set_message(self, key, **kwargs):
         self._message_key, self._message_args = key, kwargs
@@ -153,26 +151,21 @@ class FillLightPanel(QWidget):
         if not self._active:
             return
         error = ('FillLight.Disconnected' if not self._ctx.is_connected() else
-                 'FillLight.NeedFd' if not self._ctx.is_fd_mode() else
                  'FillLight.NeedBitrate' if self._ctx.get_bitrate() != P.BITRATE else None)
         if error:
             self._set_message(error)
             self._ctx.status_message(_(error), 4000)
             return
         level = self._slider.value()
-        self._set_message('FillLight.Waiting', value=level / 10)
-        self._send_request(P.build_light_control(level), level)
+        self._ctx.send_frame(P.build_light_control(level, fd=self._ctx.is_fd_mode()))
+        self._set_message('FillLight.SetQueued', value=level / 10)
 
     def _query_status(self):
         if not self._active or not self._ready():
             return
-        self._send_request(P.build_status_query())
-
-    def _send_request(self, frame, level=None):
-        self._pending_level = level
         self._request_sent_at = time.monotonic()
         self._request_timed_out = False
-        self._ctx.send_frame(frame)
+        self._ctx.send_frame(P.build_status_query(fd=self._ctx.is_fd_mode()))
         self._refresh_status()
 
     def on_frames(self, frames):
@@ -187,12 +180,6 @@ class FillLightPanel(QWidget):
                 continue
             self._status, self._last_rx = status, time.monotonic()
             self._request_sent_at = None
-            if self._pending_level is not None:
-                if status.level == self._pending_level:
-                    self._set_message('FillLight.Matched', value=status.level / 10)
-                else:
-                    self._set_message('FillLight.Mismatch', value=status.level / 10)
-                self._pending_level = None
             break
         self._refresh_status()
 
@@ -203,9 +190,6 @@ class FillLightPanel(QWidget):
         if self._request_sent_at is not None and now - self._request_sent_at >= P.STATUS_TIMEOUT:
             self._request_sent_at = None
             self._request_timed_out = True
-            if self._pending_level is not None:
-                self._pending_level = None
-                self._set_message('FillLight.Timeout')
         key = ('FillLight.Disconnected' if not connected else
                'FillLight.Querying' if self._request_sent_at is not None else
                'FillLight.QueryTimeout' if self._request_timed_out else
@@ -230,7 +214,7 @@ class FillLightPanel(QWidget):
     def _reset(self):
         self._debounce.stop()
         self._status = self._last_rx = None
-        self._pending_level = self._request_sent_at = None
+        self._request_sent_at = None
         self._request_timed_out = False
         self._set_message('FillLight.Ready')
         self._refresh_status()
@@ -245,7 +229,7 @@ class FillLightPanel(QWidget):
         self._active = False
         self._debounce.stop()
         self._status_timer.stop()
-        self._pending_level = self._request_sent_at = None
+        self._request_sent_at = None
 
     def refresh_language(self):
         for widget, key in self._texts:

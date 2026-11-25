@@ -87,6 +87,89 @@ class ThemeTests(unittest.TestCase):
             self.assertEqual(self.app.palette().color(QPalette.Mid), QColor(style.BORDER))
             self.assertEqual(self.window._get("theme"), theme)
 
+    def test_sample_points_preserve_legacy_indices_and_8m_keeps_preference(self):
+        self.settings.write_text(json.dumps({"fd_mode": True, "data_bitrate": 8_000_000,
+                                             "sample_point": 4, "data_sample_point": 1}))
+        self.window._restore_settings()
+        self.app.processEvents()
+        nominal = self.window.sample_combo
+        data = self.window.data_sample_combo
+        rate = self.window.data_bitrate_combo
+        self.assertEqual(nominal.currentData(), 0.8)
+        self.assertEqual(data.currentData(), 0.5)
+        self.assertFalse(data.isEnabled())
+        rate.setCurrentIndex(rate.findData(5_000_000))
+        self.assertEqual(data.currentData(), 0.875)
+        data.setCurrentIndex(data.findData(0.8125))
+        self.window._refresh_language()
+        self.assertEqual(data.currentData(), 0.8125)
+        rate.setCurrentIndex(rate.findData(8_000_000))
+        self.window.close()
+        saved = json.loads(self.settings.read_text())
+        self.assertEqual(saved["sample_point"], 4)
+        self.assertEqual(saved["data_sample_point"], data.findData(0.8125))
+
+    def test_connected_controls_show_configured_sample_point(self):
+        from canable_sdk import BitTiming
+        from cangui.worker import CANWorker
+
+        self.window.fd_chk.setChecked(True)
+        self.window._update_connect_ui(True, "Connected")
+        self.assertFalse(self.window.sample_combo.isEnabled())
+        self.assertFalse(self.window.data_sample_combo.isEnabled())
+        worker = CANWorker()
+        self.window._worker = worker
+        worker.timing_configured.connect(self.window._on_timing_configured)
+        try:
+            worker.timing_configured.emit(None, BitTiming(160_000_000, 1, 25, 6, 6))
+            self.assertIn("81.250%", self.window._lbl_data_sample.toolTip())
+        finally:
+            self.window._worker = None
+        self.window._update_connect_ui(False, "Disconnected")
+        self.assertTrue(self.window.sample_combo.isEnabled())
+        self.assertTrue(self.window.data_sample_combo.isEnabled())
+        self.assertNotIn("81.250%", self.window._lbl_data_sample.toolTip())
+
+    def test_device_details_follow_connected_adapter_and_language(self):
+        from cangui.worker import CANWorker
+
+        first = {"vid": 0x1D50, "pid": 0x606F, "bus": 1, "address": 2}
+        second = {**first, "address": 3}
+        with patch("cangui.main_window.ZDTCanable.list_devices", return_value=[first, second]):
+            self.window._scan_devices()
+        device_list = self.window.device_list
+        device_list.setCurrentRow(1)
+        worker = CANWorker(device=second)
+        self.window._worker = worker
+        self.window._active_device = second
+        self.window._update_connect_ui(True, "Connected")
+        worker.device_details.connect(self.window._on_device_details)
+        label = self.window._device_detail_label
+        version = "25.10.23 (fw=0x00251023, hw=0x00000200)"
+        try:
+            worker.device_details.emit(version, {"board_name": "MksMakerbase",
+                                                 "mcu_name": "STM32G431xx", "mcu_device_id": "0x468"})
+            self.app.processEvents()
+            self.assertTrue(label.isVisible())
+            self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()))
+            self.assertIn(f"固件 {version}", label.text())
+            self.assertIn("STM32G431xx (0x468)", label.text())
+            device_list.setCurrentRow(0)
+            self.assertTrue(label.isHidden())
+            self.assertNotIn(_("Scan.Connected"), device_list.item(0).text())
+            with patch("cangui.main_window.ZDTCanable.list_devices", return_value=[first]):
+                self.window._scan_devices()
+            self.assertEqual(device_list.currentItem().data(Qt.UserRole), second)
+            self.window.act_lang_en.trigger()
+            self.assertIn(f"Firmware {version}", label.text())
+            worker.device_details.emit(version, None)
+            self.assertEqual(label.text(), f"Firmware {version}")
+        finally:
+            self.window._worker = None
+            self.window._update_connect_ui(False, "Disconnected")
+        self.assertEqual(label.text(), "")
+        self.assertTrue(label.isHidden())
+
     def test_theme_survives_restart(self):
         self.switch("dark")
         self.window.close()
@@ -220,7 +303,7 @@ class ThemeTests(unittest.TestCase):
 
     def test_all_plugins_fit_default_viewport_in_both_languages_and_themes(self):
         names = {"battery_monitor", "boot_upgrade", "juxie_motor", "liangzhi_motor", "liangzhi_position",
-                 "keli_torque", "power_monitor", "torque_sensor", "fill_light"}
+                 "keli_torque", "power_monitor", "torque_sensor", "fill_light", "custom_motor"}
         self.assertEqual({p.name for p in self.window.plugins._plugins}, names)
         self.window.resize(1400, 850)
         panels = {name: self.activate(name) for name in names}

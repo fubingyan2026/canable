@@ -63,7 +63,7 @@ from canable_sdk import ZDTCanable, CANFrame, CANableCommandError, logger, CANAB
 
 | 方法 | 说明 |
 |------|------|
-| `start(loopback=None, disable_echo=None, one_shot=None)` | 启动 CAN 控制器；首次省略的选项默认为 False，后续省略则保留上次成功启动的选项 |
+| `start(loopback=None, disable_echo=None, one_shot=None, *, hardware_timestamp=None)` | 启动 CAN 控制器。首次启动时各选项默认为 `False`，同一固件上的后续启动会沿用上次成功启动的选项。 |
 | `stop()` | 停止 CAN 控制器 |
 | `recover()` | 复位 → 清缓冲 → 恢复位时序、启动选项、过滤器和负载报告 → 重启，启用 300ms TX 冷却；USB TX 错误恢复后为 500ms |
 
@@ -71,8 +71,11 @@ from canable_sdk import ZDTCanable, CANFrame, CANableCommandError, logger, CANAB
 
 | 方法 | 说明 |
 |------|------|
-| `set_bitrate(bps)` | 设置标称波特率（查 `NOMINAL_BITTIMING` 表，未命中则自动计算） |
-| `set_data_bitrate(bps)` | 设置 CAN FD 数据相波特率（查 `DATA_BITTIMING` 表，未命中则自动计算） |
+| `set_bitrate(bps, sample_point=None)` | 设置标称比特率和目标采样点，例如 `sample_point=0.8`。省略采样点时优先用标称位时序表。 |
+| `set_data_bitrate(bps, sample_point=None)` | 设置 CAN FD 数据相比特率和目标采样点。省略采样点时优先用数据相位时序表，8 Mbps 保持 50% 采样点。 |
+| `get_bit_timing(*, data_phase=False)` | 返回已发送给固件的 `BitTiming`，未配置时返回 `None`。`.sample_point` 是 0～1 的实际配置比例，`.bitrate` 是根据时序和 CAN 时钟计算的比特率。 |
+
+采样点由 `(1 + TSEG1) / (1 + TSEG1 + TSEG2)` 决定，取值随比特率和固件能力应答变化。指定目标采样点时，SDK 先匹配比特率，再选最接近目标的采样点。以仓库内 160 MHz 的 STM32G431 Candlelight 固件为例，标称 1 Mbps 可精确配置 80%，数据相 5 Mbps 可精确配置 75%、78.125%、81.25% 和 84.375%。数据相 5 Mbps 请求 80% 时，实际配置为 81.25%。
 
 #### 收发
 
@@ -102,6 +105,7 @@ from canable_sdk import ZDTCanable, CANFrame, CANableCommandError, logger, CANAB
 | `clear_filters()` | 清除所有过滤器 |
 | `get_termination()` / `set_termination(enabled)` | 120Ω 终端电阻读写 |
 | `set_bus_load_report(interval)` | 启用/关闭总线负载百分比报告（0=off, 1..100，单位 100ms） |
+| `get_bus_load()` | 获取 SDK 最近解析到的固件总线负载百分比。未启用上报、尚未收到报告或控制器已停止时返回 `None`。报告随接收流程更新，可通过 `receive()` 或后台监听处理。 |
 | `set_pin_status(pin_id, operation)` | 控制处理器引脚（如 BOOT0：`PINOP_Reset`/`PINOP_Set`/`PINOP_Tristate` 等） |
 | `get_pin_status(pin_id)` | 读取引脚状态位标志（`PINST_High`/`PINST_Enabled`） |
 
@@ -110,7 +114,7 @@ from canable_sdk import ZDTCanable, CANFrame, CANableCommandError, logger, CANAB
 | 方法 | 说明 |
 |------|------|
 | `on_receive(callback)` | 注册接收回调（参数为 `CANFrame`） |
-| `on_overflow(callback)` | 注册溢出回调 |
+| `on_overflow(callback)` | 注册 USB 接收溢出回调。主机 USB 层或固件报告溢出时调用。 |
 | `start_listening()` | 启动后台接收线程，自动分发到已注册回调 |
 | `stop_listening()` | 停止回调并等待接收线程退出，保持 CAN 控制器运行 |
 
@@ -191,12 +195,15 @@ bus.start()                               # 4. 启动
 - **ElmueSoft 变长协议**（优先，能力标志含 `ELM_DevFlagProtocolElmue`）：消息头 `{size, msg_type}`，类型包括 `MSG_TxFrame`/`MSG_TxEcho`/`MSG_RxFrame`/`MSG_Error`/`MSG_String`/`MSG_Busload`，TX 帧使用 1 字节 marker（1-255）做 Echo 匹配
 - **Legacy 协议**：向后兼容旧固件，接收包长由控制器 FD/时间戳模式决定（20/24/76/80 字节），不可仅根据当前帧的 FD 标志推断时间戳。
 
+默认使用主机时间。固件声明支持硬件时间戳时，可用 `start(hardware_timestamp=True)` 启用。此时 `CANFrame.timestamp` 为固件 32 位微秒计数换算成的秒数，约每 71.5 分钟回绕。ElmueSoft 模式下，接收帧、TX 回显和错误帧均可提供该时间戳。
+
 ## 错误处理
 
 - ElmueSoft 模式下，控制写入和 `ELM_ReqGetLastError` 查询作为一个加锁事务执行，固件拒绝命令或反馈读取失败都会抛出异常；Legacy 模式不查询该扩展命令。
 - `send()` 遇到 USB pipe 错误时通过端点 `clear_halt()` 清除 STALL；短写也视为失败并重置控制器。错误恢复后仍向调用方报告该次发送失败，不自动重发，以免重复发送可能已被设备接收的帧。
 - 开启回显时最多保留 255 个在途 marker，收到回显后释放；全部占用时明确报错，不覆盖未确认记录。持续发送时应同步接收（或启用后台监听）；无需回显的 ElmueSoft 应用可用 `start(disable_echo=True)`。
-- `receive()` 遇到 USB overflow 时丢弃中断的协议片段并调用溢出回调，保留下次读取的数据和未确认 TX 记录。
+- `receive()` 遇到主机 USB 溢出时清理可能不完整的接收片段，保留未确认的 TX 记录。收到固件的溢出报告时仍会交付对应的错误帧和后续数据。两种情况都会通知溢出回调。
+- SDK 优先用 libusb 错误码区分超时、溢出、STALL 和设备移除。后台监听对连续相同的接收错误只记一次，直接调用 `receive()` 仍会收到 USB 设备掉线等异常。
 - `receive(timeout=0)` 做一次 USB 读取并将 USB 超时设为 1ms，不会把零传给 libusb 而无限等待。其他超时采用单调时钟，并等待正常帧而跳过负载报告等辅助消息。
 - 错误帧解析支持 `eErrFlagsCanID` 全部位（`Bus-off`/`No-ACK`/`CRC-Err`/`Arbitration lost` 等）和 Byte1-Byte5 详细字段
 

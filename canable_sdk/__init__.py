@@ -20,6 +20,7 @@ if _sys.platform == "win32":
     _dll_handle = os.add_dll_directory(_dll_dir)
 
 from .driver import ZDTCanable, CANableCommandError  # noqa: E402
+from .bitrate import BitTiming  # noqa: E402
 from .frame import CANFrame  # noqa: E402
 from .constants import logger, CANABLE_VID, CANABLE_PID, FRM_FDF, FRM_BRS, FRM_ESI  # noqa: E402
 
@@ -28,6 +29,7 @@ __version__ = "0.1.0"
 __all__ = [
     "ZDTCanable",
     "CANableCommandError",
+    "BitTiming",
     "CANFrame",
     "logger",
     "CANABLE_VID", "CANABLE_PID",

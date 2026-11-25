@@ -1,22 +1,23 @@
 {
   "plugin.active_list": [
-    "fill_light"
+    "custom_motor",
+    "juxie_motor"
   ],
   "bitrate": 1000000,
   "fd_mode": true,
-  "data_bitrate": 1000000,
-  "sample_point": 1,
+  "data_bitrate": 5000000,
+  "sample_point": 4,
   "autoscroll": true,
   "collapse": true,
   "theme": "light",
   "language": "zh",
   "filters": [],
-  "splitter": "000000ff0000000100000002000000f4000003b601ffffffff010000000100",
-  "trace_hdr": "000000ff000000000000000100000001000000050000000000000000000000000000000000000004ae0000000a0001000000000000010000000000000064ffffffff00000084000000000000000a0000002c00000001000000000000006400000001000000000000003f00000001000000000000002e00000001000000000000004500000001000000000000004600000001000000000000025900000001000000010000004900000001000000000000004c0000000100000000000000380000000100000002000003e8000000000000000000000000000000000000000001",
-  "send_hdr": "000000ff00000000000000010000000000000002000000000000000000000000000000000000000243000000080001010000000000010000000000000064ffffffff0000008400000000000000080000008000000001000000000000003100000001000000000000003c00000001000000000000002b00000001000000000000009b00000001000000010000003d00000001000000000000002800000001000000000000002b0000000100000000000003e8000000000000000000000000000000000000000001",
+  "splitter": "000000ff0000000100000002000001400000029801ffffffff010000000100",
+  "trace_hdr": "000000ff000000000000000100000001000000050000000000000000000000000000000000000002800000000a0001000000000000010000000000000064ffffffff00000084000000000000000a0000002c00000001000000000000006400000001000000000000003f00000001000000000000002e00000001000000000000004500000001000000000000004600000001000000000000002b00000001000000010000004900000001000000000000004c0000000100000000000000380000000100000002000003e8000000000000000000000000000000000000000001",
+  "send_hdr": "000000ff000000000000000100000000000000020000000000000000000000000000000000000001f3000000080001010000000000010000000000000064ffffffff0000008400000000000000080000008000000001000000000000003100000001000000000000003c00000001000000000000002b00000001000000000000004b00000001000000010000003d00000001000000000000002800000001000000000000002b0000000100000000000003e8000000000000000000000000000000000000000001",
   "filter_hdr": "000000ff00000000000000010000000000000001000000000000000000000000000000000000000243000000040001010000000000010000000000000064ffffffff0000008400000000000000040000002b0000000100000000000001a700000001000000010000002b0000000100000000000000460000000100000000000003e8000000000000000000000000000000000000000001",
-  "geometry": "01d9d0cb0003000000000c01000000010000137e0000040300000c01000000200000137e000004030000000100000000078000000c01000000200000137e00000403",
-  "state": "000000ff00000000fd000000010000000100000259000003a7fc0200000003fb0000001000530065006e00640044006f0063006b010000001e000003a7000000b500fffffffb0000001400460069006c0074006500720044006f0063006b08000002a1000001240000009900fffffffb0000001400460069006c0074006500720046006f0063006b0100000243000000e100000000000000000000051e000003a700000004000000040000000800000008fc00000000",
+  "geometry": "01d9d0cb0003000000000c74000000330000105b000003b700000c74000000520000105b000003b70000000100000000078000000c74000000520000105b000003b7",
+  "state": "000000ff00000000fd0000000100000001000002090000033dfc0200000003fb0000001000530065006e00640044006f0063006b080000001e0000033d000000b500fffffffb0000001400460069006c0074006500720044006f0063006b08000002a1000001240000009900fffffffb0000001400460069006c0074006500720046006f0063006b0100000243000000e10000000000000000000003e80000032900000004000000040000000800000008fc00000000",
   "send_dock_floating": false,
   "filter_dock_floating": false,
   "plugin.boot_upgrade.host_id": 1793,
@@ -24,7 +25,7 @@
   "plugin.boot_upgrade.fw_version": 1,
   "plugin.boot_upgrade.frame_size": 64,
   "plugin.boot_upgrade.fw_path": "C:/Users/32457/Desktop/stm32_workspace_/stm32_g474_boot/stm32_g474_boot.bin",
-  "active_tab": "plugin.fill_light",
+  "active_tab": "trace",
   "plugin.power_monitor.auto_request": true,
   "plugin.power_monitor.feedback_mask": 127,
   "plugin.power_monitor.req_interval": 1000,
@@ -37,7 +38,7 @@
   "plugin.juxie_motor.vel_max": 500.0,
   "plugin.juxie_motor.torque_max": 300.0,
   "plugin.juxie_motor.auto_send": true,
-  "data_sample_point": 0,
+  "data_sample_point": 7,
   "plugin.torque_sensor.offset0": 0.0,
   "plugin.torque_sensor.sample_rate": 102,
   "plugin.torque_sensor.auto_init": true,
@@ -48,28 +49,326 @@
   "plugin.juxie_motor.auto_clear": false,
   "plugin.juxie_motor.clear_interval": 98,
   "plugin.juxie_motor.mit_interval": 10,
-  "plugin.juxie_motor.auto_request": true,
+  "plugin.juxie_motor.auto_request": false,
   "plugin.juxie_motor.mirror": true,
   "plugin.juxie_motor.wave_amp": 30.0,
   "plugin.juxie_motor.wave_period": 0.5,
   "plugin.juxie_motor.wave_hold_hi": 0.0,
   "plugin.juxie_motor.wave_hold_lo": 0.0,
   "plugin.battery_monitor.auto_poll": false,
-  "paused": true,
+  "paused": false,
   "plugin.juxie_motor.sdo_torque_nm": 9.5,
   "plugin.juxie_motor.sdo_mode": "current",
   "plugin.juxie_motor.sdo_current_ma": 200,
-  "plugin.juxie_motor.target_pos": 196,
+  "plugin.juxie_motor.target_pos": 132,
   "plugin.juxie_motor.target_vel": 0.0,
-  "plugin.juxie_motor.kp": 12.0,
-  "plugin.juxie_motor.kd": 0.02,
+  "plugin.juxie_motor.kp": 6.0,
+  "plugin.juxie_motor.kd": 0.01,
   "plugin.juxie_motor.target_torque": 0.0,
   "ui.layout_version": 1,
   "plugin.juxie_motor.wave_interval": 5,
-  "plugin.fill_light.level": 563,
-  "plugin.fill_light.last_on": 563,
-  "plugin.fill_light.auto": true,
+  "plugin.fill_light.level": 250,
+  "plugin.fill_light.last_on": 250,
+  "plugin.fill_light.auto": false,
   "plugin.liangzhi_motor.transport": 0,
   "plugin.liangzhi_motor.canopen_node": 1,
-  "plugin.liangzhi_motor.node": 1
+  "plugin.liangzhi_motor.node": 1,
+  "plugin.liangzhi_position.sample_hz": 100,
+  "plugin.liangzhi_position.axis_1": {
+    "gear_ratio": 35.0,
+    "target_deg": 1.325,
+    "velocity_rpm": 0.0,
+    "torque_nm": 0.0,
+    "trajectory_rpm": 3.0,
+    "jog_deg": 2.0,
+    "slider_min_deg": -65.0,
+    "slider_max_deg": 90.0,
+    "reciprocal_rpm": 2.0,
+    "mode": 5
+  },
+  "plugin.liangzhi_position.axis_2": {
+    "gear_ratio": 35.0,
+    "target_deg": 0.0,
+    "velocity_rpm": 0.0,
+    "torque_nm": 0.0,
+    "trajectory_rpm": 1.0,
+    "jog_deg": 2.0,
+    "slider_min_deg": -90.0,
+    "slider_max_deg": 60.0,
+    "reciprocal_rpm": 2.0,
+    "mode": 5
+  },
+  "plugin.liangzhi_position.polling_enabled": true,
+  "plugin.liangzhi_position.transport": 0,
+  "plugin.liangzhi_position.csv_directory": "C:\\Users\\32457\\Desktop\\canable",
+  "plugin.custom_motor.preferences": {
+    "node": 1,
+    "axis_count": 2,
+    "axis": 1,
+    "single_interval": 50,
+    "group_interval": 50,
+    "new_node": 1,
+    "management": 4,
+    "protocol": 3,
+    "nominal": 1000,
+    "data": 5000,
+    "config": 1,
+    "query": 1,
+    "page": "single",
+    "fans_enabled": false,
+    "fan_outputs": [
+      255,
+      255,
+      255,
+      255,
+      255,
+      255,
+      255
+    ],
+    "single": {
+      "mode": "mit",
+      "acks": {
+        "speed": 3
+      },
+      "values": {
+        "speed": {
+          "target_speed": 10.0,
+          "current_limit": 1.0
+        },
+        "position": {
+          "target_pos": 0.0,
+          "speed_limit": 0.0,
+          "current_limit": 0.0
+        },
+        "mit": {
+          "kp": 2.0,
+          "kd": 0.0,
+          "target_pos": 3.1,
+          "target_speed": 0.0,
+          "feedforward": 0.0
+        },
+        "current": {
+          "target_current": 0.0
+        },
+        "torque": {
+          "target_torque": 0.0
+        }
+      }
+    },
+    "group": [
+      {
+        "mode": "speed",
+        "acks": {
+          "speed": 3
+        },
+        "values": {
+          "speed": {
+            "target_speed": 0.0,
+            "current_limit": 0.0
+          },
+          "position": {
+            "target_pos": 0.0,
+            "speed_limit": 0.0,
+            "current_limit": 0.0
+          },
+          "mit": {
+            "kp": 0.0,
+            "kd": 0.0,
+            "target_pos": 0.0,
+            "target_speed": 0.0,
+            "feedforward": 0.0
+          },
+          "current": {
+            "target_current": 0.0
+          },
+          "torque": {
+            "target_torque": 0.0
+          }
+        }
+      },
+      {
+        "mode": "speed",
+        "acks": {
+          "speed": 3
+        },
+        "values": {
+          "speed": {
+            "target_speed": 0.0,
+            "current_limit": 0.0
+          },
+          "position": {
+            "target_pos": 0.0,
+            "speed_limit": 0.0,
+            "current_limit": 0.0
+          },
+          "mit": {
+            "kp": 0.0,
+            "kd": 0.0,
+            "target_pos": 0.0,
+            "target_speed": 0.0,
+            "feedforward": 0.0
+          },
+          "current": {
+            "target_current": 0.0
+          },
+          "torque": {
+            "target_torque": 0.0
+          }
+        }
+      },
+      {
+        "mode": "speed",
+        "acks": {
+          "speed": 3
+        },
+        "values": {
+          "speed": {
+            "target_speed": 0.0,
+            "current_limit": 0.0
+          },
+          "position": {
+            "target_pos": 0.0,
+            "speed_limit": 0.0,
+            "current_limit": 0.0
+          },
+          "mit": {
+            "kp": 0.0,
+            "kd": 0.0,
+            "target_pos": 0.0,
+            "target_speed": 0.0,
+            "feedforward": 0.0
+          },
+          "current": {
+            "target_current": 0.0
+          },
+          "torque": {
+            "target_torque": 0.0
+          }
+        }
+      },
+      {
+        "mode": "speed",
+        "acks": {
+          "speed": 3
+        },
+        "values": {
+          "speed": {
+            "target_speed": 0.0,
+            "current_limit": 0.0
+          },
+          "position": {
+            "target_pos": 0.0,
+            "speed_limit": 0.0,
+            "current_limit": 0.0
+          },
+          "mit": {
+            "kp": 0.0,
+            "kd": 0.0,
+            "target_pos": 0.0,
+            "target_speed": 0.0,
+            "feedforward": 0.0
+          },
+          "current": {
+            "target_current": 0.0
+          },
+          "torque": {
+            "target_torque": 0.0
+          }
+        }
+      },
+      {
+        "mode": "speed",
+        "acks": {
+          "speed": 3
+        },
+        "values": {
+          "speed": {
+            "target_speed": 0.0,
+            "current_limit": 0.0
+          },
+          "position": {
+            "target_pos": 0.0,
+            "speed_limit": 0.0,
+            "current_limit": 0.0
+          },
+          "mit": {
+            "kp": 0.0,
+            "kd": 0.0,
+            "target_pos": 0.0,
+            "target_speed": 0.0,
+            "feedforward": 0.0
+          },
+          "current": {
+            "target_current": 0.0
+          },
+          "torque": {
+            "target_torque": 0.0
+          }
+        }
+      },
+      {
+        "mode": "speed",
+        "acks": {
+          "speed": 3
+        },
+        "values": {
+          "speed": {
+            "target_speed": 0.0,
+            "current_limit": 0.0
+          },
+          "position": {
+            "target_pos": 0.0,
+            "speed_limit": 0.0,
+            "current_limit": 0.0
+          },
+          "mit": {
+            "kp": 0.0,
+            "kd": 0.0,
+            "target_pos": 0.0,
+            "target_speed": 0.0,
+            "feedforward": 0.0
+          },
+          "current": {
+            "target_current": 0.0
+          },
+          "torque": {
+            "target_torque": 0.0
+          }
+        }
+      },
+      {
+        "mode": "speed",
+        "acks": {
+          "speed": 3
+        },
+        "values": {
+          "speed": {
+            "target_speed": 0.0,
+            "current_limit": 0.0
+          },
+          "position": {
+            "target_pos": 0.0,
+            "speed_limit": 0.0,
+            "current_limit": 0.0
+          },
+          "mit": {
+            "kp": 0.0,
+            "kd": 0.0,
+            "target_pos": 0.0,
+            "target_speed": 0.0,
+            "feedforward": 0.0
+          },
+          "current": {
+            "target_current": 0.0
+          },
+          "torque": {
+            "target_torque": 0.0
+          }
+        }
+      }
+    ],
+    "pn_number": "",
+    "config_drafts": {},
+    "pn_drafts": {}
+  }
 }

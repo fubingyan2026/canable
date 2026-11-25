@@ -4,6 +4,7 @@ Main entrypoint: ZDTCanable class.
 """
 from __future__ import annotations
 
+import errno
 import math
 import struct
 import threading
@@ -31,9 +32,31 @@ from .constants import (
     FEEDBACK_NAMES,
     logger,
 )
-from .bitrate import NOMINAL_BITTIMING, DATA_BITTIMING, TimingLimits, DATA_LIMITS, calculate_timing
+from .bitrate import (NOMINAL_BITTIMING, DATA_BITTIMING, BitTiming, TimingLimits,
+                      DATA_LIMITS, calculate_timing)
 from .frame import CANFrame
 from .protocol import _ElmueProtocol
+
+
+_LIBUSB_FAILURE_KINDS = {-7: "timeout", -8: "overflow", -9: "pipe"}
+
+
+def _usb_failure_kind(error: usb.core.USBError) -> str | None:
+    if isinstance(error, usb.core.USBTimeoutError):
+        return "timeout"
+    code = error.backend_error_code
+    if code is not None and (-12 <= code < 0 or code == -99):
+        # libusb-1.0 codes are stable across platforms. A disconnect, for
+        # example, must not fall through to a localized timeout description.
+        return _LIBUSB_FAILURE_KINDS.get(code)
+    message = str(error).lower()
+    if error.errno in (errno.ETIMEDOUT, 110, 10060) or "timeout" in message:
+        return "timeout"
+    if error.errno in (errno.EOVERFLOW, 75, 121) or "overflow" in message:
+        return "overflow"
+    if error.errno in (errno.EPIPE, 232) or "pipe" in message:
+        return "pipe"
+    return None
 
 
 class CANableCommandError(RuntimeError):
@@ -85,6 +108,8 @@ class ZDTCanable:
         self._one_shot: bool = False
         self._nominal_configured = False
         self._data_configured = False
+        self._nominal_timing: BitTiming | None = None
+        self._data_timing: BitTiming | None = None
         self._needs_reconfigure = False
         self._filters = []
         self._bus_load_interval = 0
@@ -359,11 +384,11 @@ class ZDTCanable:
     #  CAN controller lifecycle
     # ================================================================
     def start(self, loopback: Optional[bool] = None, disable_echo: Optional[bool] = None,
-              one_shot: Optional[bool] = None):
+              one_shot: Optional[bool] = None, *, hardware_timestamp: Optional[bool] = None):
         with self._lifecycle(), self._lock:
-            self._start(loopback, disable_echo, one_shot)
+            self._start(loopback, disable_echo, one_shot, hardware_timestamp)
 
-    def _start(self, loopback, disable_echo, one_shot):
+    def _start(self, loopback, disable_echo, one_shot, hardware_timestamp):
         if self.dev is None:
             raise RuntimeError("USB device is not open")
         if self._running:
@@ -375,6 +400,11 @@ class ZDTCanable:
         loopback = self._loopback if loopback is None else bool(loopback)
         disable_echo = self._disable_echo if disable_echo is None else bool(disable_echo)
         one_shot = self._one_shot if one_shot is None else bool(one_shot)
+        timestamp_supported = bool(self._capabilities & GS_DevFlagTimestamp)
+        if hardware_timestamp and not timestamp_supported:
+            raise RuntimeError("firmware does not advertise hardware timestamps")
+        use_timestamp = (self._has_timestamp if hardware_timestamp is None
+                         else bool(hardware_timestamp)) and timestamp_supported
 
         # FD is enabled implicitly by configuring data timing in this firmware.
         if self._data_configured and not self._fd_mode:
@@ -388,6 +418,10 @@ class ZDTCanable:
             for operation, can_id, mask in self._filters:
                 self._ctrl_out_checked(ELM_ReqSetFilter,
                                        data=struct.pack('<BIIII', operation, can_id, mask, 0, 0))
+        if self._bus_load_interval and self._protocol == "elmue":
+            # This firmware accepts the interval while stopped and retains it
+            # through START. A rejected setting must leave the controller stopped.
+            self.set_bus_load_report(self._bus_load_interval)
         self._clear_receive_buffers(drain=True)
         flags = 0
         if self._protocol == "elmue":
@@ -405,22 +439,23 @@ class ZDTCanable:
         if disable_echo:
             flags |= ELM_DevFlagDisableTxEcho
 
+        if use_timestamp:
+            flags |= GS_DevFlagTimestamp
+
         if self._fd_mode:
             flags |= GS_DevFlagCAN_FD
 
         payload = struct.pack('<II', GS_ModeStart, flags)
         self._ctrl_out_checked(GS_ReqSetDeviceMode, data=payload)
 
-        self._has_timestamp = bool(flags & GS_DevFlagTimestamp)
-        if self._parser and isinstance(self._parser, _ElmueProtocol):
+        self._has_timestamp = use_timestamp
+        if self._parser is not None:
             self._parser.set_timestamp_mode(self._has_timestamp)
 
         self._running = True
         self._loopback, self._disable_echo, self._one_shot = loopback, disable_echo, one_shot
         self._needs_reconfigure = False
         self._last_error_info = None
-        if self._bus_load_interval:
-            self.set_bus_load_report(self._bus_load_interval)
         time.sleep(0.05)  # allow transceiver/isolator to power up
         logger.info("CAN started (protocol=%s, FD=%s, loopback=%s, flags=0x%X, bitrate=%s, data_bitrate=%s)",
                     self._protocol, self._fd_mode, bool(flags & GS_DevFlagLoopback),
@@ -498,6 +533,13 @@ class ZDTCanable:
     # ================================================================
     #  Bit timing configuration
     # ================================================================
+    def get_bit_timing(self, *, data_phase: bool = False) -> BitTiming | None:
+        """Return the timing sent to the controller, or None if unconfigured."""
+        with self._lock:
+            if data_phase:
+                return self._data_timing if self._data_configured else None
+            return self._nominal_timing if self._nominal_configured else None
+
     def set_bitrate(self, bitrate: int, sample_point: float | None = None):
         with self._lock:
             if self._running:
@@ -505,12 +547,13 @@ class ZDTCanable:
             brp, seg1, seg2, sjw = self._select_timing(bitrate, sample_point, False)
             payload = struct.pack('<IIIII', 0, seg1, seg2, sjw, brp)
             self._ctrl_out_checked(GS_ReqSetBitTiming, data=payload)
+            timing = BitTiming(self._can_clock, brp, seg1, seg2, sjw)
+            self._nominal_timing = timing
             self._bitrate = bitrate
             self._sample_point = sample_point
             self._nominal_configured = True
-        sample_pct = (1 + seg1) / (1 + seg1 + seg2) * 100
-        logger.info("nominal bitrate set: %d bps (brp=%d seg1=%d seg2=%d sjw=%d sample=%.1f%%)",
-                    bitrate, brp, seg1, seg2, sjw, sample_pct)
+        logger.info("nominal bitrate set: %g bps (brp=%d seg1=%d seg2=%d sjw=%d sample=%.3f%%)",
+                    timing.bitrate, brp, seg1, seg2, sjw, timing.sample_point * 100)
 
     def set_data_bitrate(self, data_bitrate: int, sample_point: float | None = None):
         with self._lock:
@@ -521,12 +564,13 @@ class ZDTCanable:
             brp, seg1, seg2, sjw = self._select_timing(data_bitrate, sample_point, True)
             payload = struct.pack('<IIIII', 0, seg1, seg2, sjw, brp)
             self._ctrl_out_checked(GS_ReqSetBitTimingFD, data=payload)
+            timing = BitTiming(self._can_clock, brp, seg1, seg2, sjw)
+            self._data_timing = timing
             self._data_bitrate = data_bitrate
             self._data_sample_point = 0.5 if data_bitrate == 8_000_000 else sample_point
             self._data_configured = True
-        sample_pct = (1 + seg1) / (1 + seg1 + seg2) * 100
-        logger.info("data bitrate set: %d bps (brp=%d seg1=%d seg2=%d sjw=%d sample=%.1f%%)",
-                    data_bitrate, brp, seg1, seg2, sjw, sample_pct)
+        logger.info("data bitrate set: %g bps (brp=%d seg1=%d seg2=%d sjw=%d sample=%.3f%%)",
+                    timing.bitrate, brp, seg1, seg2, sjw, timing.sample_point * 100)
 
     def _calc_bitrate_params(self, bitrate: int, data_phase: bool = False,
                              sample_point: float | None = None):
@@ -582,7 +626,7 @@ class ZDTCanable:
                 if len(raw) > 0 and len(raw) % MAX_PACKET_SIZE == 0:
                     self.ep_out.write(b'', timeout=timeout)
         except usb.core.USBError as e:
-            pipe_error = getattr(e, 'errno', None) in (32, 232) or 'pipe' in str(e).lower()
+            pipe_error = _usb_failure_kind(e) == "pipe"
             if pipe_error or short_write:
                 logger.warning("USB TX failed; recovering controller: %s", e)
                 try:
@@ -648,11 +692,13 @@ class ZDTCanable:
                          else self._recv_legacy(remaining))
             if not self._running or session_id != self._session_id:
                 break
-            if self._rx_overflow:
+            if frame is not None and frame.is_error:
+                self._last_error_info = frame._error_info
+            if self._rx_overflow or (frame is not None and frame._rx_overflow):
                 self._notify_overflow()
+                if not self._running or session_id != self._session_id:
+                    break
             if frame is not None:
-                if frame.is_error:
-                    self._last_error_info = frame._error_info
                 return frame
         return None
 
@@ -662,25 +708,8 @@ class ZDTCanable:
             if frame is not None:
                 return frame
 
-        try:
-            data = self.ep_in.read(256, timeout=max(1, math.ceil(timeout * 1000)))
-        except usb.core.USBError as e:
-            errno = getattr(e, "errno", None)
-            if errno in (110, 10060) or "timeout" in str(e).lower():
-                return None
-            if errno in (75, 121) or "overflow" in str(e).lower():
-                self._parser.reset_rx()
-                self._rx_overflow = True
-                return None
-            raise
-
-        if not data:
-            return None
-
-        raw = bytes(data)
-        frames = self._parser.feed(raw)
-
-        return self._take_first_frame(frames)
+        data = self._read_usb(256, timeout)
+        return self._take_first_frame(self._parser.feed(bytes(data))) if data else None
 
     def _take_first_frame(self, frames: list) -> Optional[CANFrame]:
         """Return first frame, push the rest to pending buffer."""
@@ -691,24 +720,27 @@ class ZDTCanable:
         return frames[0]
 
     def _recv_legacy(self, timeout: float = 1.0) -> Optional[CANFrame]:
+        # Use a packet multiple so libusb can receive the full first packet
+        # of an FD frame even where the total transfer is only 76/80 bytes.
+        data = self._read_usb(128, timeout)
+        if not data:
+            return None
+        return CANFrame.from_legacy_bytes(bytes(data), has_timestamp=self._has_timestamp,
+                                          fd_mode=self._fd_mode)
+
+    def _read_usb(self, size: int, timeout: float):
         try:
-            # Round to an endpoint packet multiple to avoid libusb overflow
-            # when a transfer contains the 64-byte first packet of an FD frame.
-            data = self.ep_in.read(128, timeout=max(1, math.ceil(timeout * 1000)))
-        except usb.core.USBError as e:
-            errno = getattr(e, "errno", None)
-            if errno in (110, 10060) or "timeout" in str(e).lower():
+            return self.ep_in.read(size, timeout=max(1, math.ceil(timeout * 1000)))
+        except usb.core.USBError as error:
+            kind = _usb_failure_kind(error)
+            if kind == "timeout":
                 return None
-            if errno in (75, 121) or "overflow" in str(e).lower():
+            if kind == "overflow":
+                if self._parser is not None:
+                    self._parser.reset_rx()
                 self._rx_overflow = True
                 return None
             raise
-
-        if not data:
-            return None
-
-        return CANFrame.from_legacy_bytes(bytes(data), has_timestamp=self._has_timestamp,
-                                          fd_mode=self._fd_mode)
 
     def _notify_overflow(self):
         if self._overflow_cb:
@@ -829,7 +861,17 @@ class ZDTCanable:
         with self._lock:
             payload = struct.pack('<B', interval)
             self._ctrl_out_checked(ELM_ReqSetBusLoadReport, data=payload)
-            self._bus_load_interval = interval
+            with self._receive_lock:
+                if self._parser is not None and interval != self._bus_load_interval:
+                    self._parser.bus_load = None
+                self._bus_load_interval = interval
+
+    def get_bus_load(self) -> Optional[int]:
+        """Return the latest percentage received in this session, or None."""
+        with self._receive_lock:
+            if self._running and self._bus_load_interval and self._parser is not None:
+                return self._parser.bus_load
+        return None
 
     def get_board_info(self) -> Optional[dict]:
         """Return board information (MCU name, board name, device ID)."""
@@ -934,9 +976,11 @@ class ZDTCanable:
                 self.start_listening()
 
     def _listen_loop(self, stop_event):
+        last_error = None
         while self._running and not stop_event.is_set():
             try:
                 frame = self.receive(timeout=0.1)
+                last_error = None
                 if frame is not None:
                     for cb in tuple(self._callbacks):
                         if stop_event.is_set():
@@ -946,6 +990,8 @@ class ZDTCanable:
                         except Exception:
                             logger.exception("receive callback failed")
             except Exception as e:
-                if self._running and not stop_event.is_set():
+                signature = (type(e), getattr(e, "backend_error_code", None), str(e))
+                if signature != last_error and self._running and not stop_event.is_set():
                     logger.warning("receive error: %s", e)
+                last_error = signature
                 stop_event.wait(0.01)

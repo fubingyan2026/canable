@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import struct
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from .constants import (
@@ -19,6 +19,7 @@ from .constants import (
     ERID_Tx_Timeout, ERID_Arbitration_lost,
     ERID_Controller_problem, ERID_Protocol_violation, ERID_Transceiver_error,
     ERID_Bus_error, ERID_Controller_restarted,
+    ER1_Rx_Buffer_Overflow, ER1_Tx_Buffer_Overflow,
 )
 
 
@@ -61,6 +62,7 @@ class CANFrame:
     echo_id:     int   = 0
     is_tx:       bool  = False
     _error_info: str   = ""
+    _rx_overflow: bool = field(default=False, repr=False, compare=False, kw_only=True)
 
     def __post_init__(self):
         if not isinstance(self.data, bytes):
@@ -257,12 +259,20 @@ class CANFrame:
                 parts.append("CTRL-RESTARTED")
             if can_id_full & ERID_CRC_Error:
                 parts.append("CRC-ERR")
+            controller_flags = (data[1] if can_id_full & ERID_Controller_problem and len(data) >= 2
+                                else 0)
+            rx_overflow = bool(controller_flags & ER1_Rx_Buffer_Overflow)
+            if rx_overflow:
+                parts.append("RX-OVERFLOW")
+            if controller_flags & ER1_Tx_Buffer_Overflow:
+                parts.append("TX-OVERFLOW")
             if not parts:
                 parts.append(f"ERR-0x{can_id_full & ~CAN_ID_Error:02X}")
             return cls(
                 can_id=0, data=bytes([can_id_full & 0xFF]),
-                timestamp=time.time(), is_tx=False,
+                timestamp=ts, is_tx=False,
                 _error_info=" ".join(parts),
+                _rx_overflow=rx_overflow,
             )
 
         is_tx = (echo_id != ECHO_RxData)

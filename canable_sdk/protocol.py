@@ -300,8 +300,10 @@ class _ElmueProtocol:
 
         return CANFrame(
             can_id=0, data=bytes([err_id & 0xFF]),
-            timestamp=time.time(), is_tx=False,
+            timestamp=(struct.unpack_from('<I', msg, 14)[0] / 1_000_000.0
+                       if self._has_timestamp else time.time()), is_tx=False,
             _error_info=" ".join(parts),
+            _rx_overflow=bool(app_flags & APP_UsbInOverflow),
         )
 
     def _parse_string(self, msg: bytes):

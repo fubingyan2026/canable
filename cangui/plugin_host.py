@@ -90,6 +90,25 @@ class PluginContext:
     def get_bitrate(self) -> int:
         return self._mw.bitrate_combo.currentData() or 500_000
 
+    def get_data_bitrate(self) -> int | None:
+        """Return the data bitrate configured on the active CAN FD controller."""
+        worker = self._mw._worker
+        if worker is not None and worker._connected and worker.fd_mode:
+            return worker.data_bitrate
+        return None
+
+    def send_latest_frame(self, frame: CANFrame, max_queue_age: float) -> None:
+        """Coalesce queued copies of a cyclic frame using its object identity."""
+        worker = self._mw._worker
+        if worker is not None and self.is_connected():
+            worker.send_latest(frame, max_queue_age)
+
+    def cancel_latest_frame(self, frame: CANFrame) -> None:
+        """Remove a cyclic frame still waiting in the worker queue."""
+        worker = self._mw._worker
+        if worker is not None:
+            worker.cancel_latest(frame)
+
     # ----- 设置持久化 -----
     def get_setting(self, key: str, default=None):
         """读取插件设置（自动加 `plugin.` 前缀，与核心设置隔离）。"""
