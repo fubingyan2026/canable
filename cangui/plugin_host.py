@@ -97,11 +97,12 @@ class PluginContext:
             return worker.data_bitrate
         return None
 
-    def send_latest_frame(self, frame: CANFrame, max_queue_age: float) -> None:
+    def send_latest_frame(self, frame: CANFrame, max_queue_age: float, *,
+                          interval_ms: int | None = None) -> None:
         """Coalesce queued copies of a cyclic frame using its object identity."""
         worker = self._mw._worker
         if worker is not None and self.is_connected():
-            worker.send_latest(frame, max_queue_age)
+            worker.send_latest(frame, max_queue_age, interval_ms=interval_ms)
 
     def cancel_latest_frame(self, frame: CANFrame) -> None:
         """Remove a cyclic frame still waiting in the worker queue."""

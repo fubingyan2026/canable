@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import errno
 import logging
 import time
 from collections import deque
@@ -13,14 +14,21 @@ from itertools import islice
 from typing import List, Optional
 
 from PySide6.QtCore import Signal, QMutex, QMutexLocker, QObject, Slot
+from usb.core import USBError
 
 from .i18n import _
 
-from canable_sdk import ZDTCanable, CANFrame
+from canable_sdk import ZDTCanable, CANFrame, TxEchoExhaustedError
 
 logger = logging.getLogger("cangui.worker")
 IO_ERROR_REPORT_INTERVAL = 2.0
 IO_RECOVERY_GRACE = 1.0
+RX_TIMEOUT = 0.010
+FAST_RX_TIMEOUT = 0.001
+MAX_TX_PENDING = 256
+TX_BATCH_SIZE = 16
+TX_TIMEOUT_MS = 100
+RX_FAILURE_TIMEOUT = 2.0
 
 
 @dataclass
@@ -78,6 +86,8 @@ class CANWorker(QObject):
         self._bus: Optional[ZDTCanable] = None
         self._connected = False
         self._running   = False
+        self._stop_requested = False
+        self._disconnect_reason = ""
         self._mutex     = QMutex()
         self._filters: List[CANFilter] = []
         self.bitrate = 500_000
@@ -94,7 +104,9 @@ class CANWorker(QObject):
         self._last_dropped = 0      # 上次 take_batch 因上限丢弃的帧数
         # 发送队列：主线程放入，子线程在 run() 中取出执行
         self._send_queue: deque = deque()
+        self._send_queue_full = False
         self._latest_frames: dict[int, tuple[CANFrame, float]] = {}
+        self._fast_rx_until = 0.0
         self._send_mutex = QMutex()
         # 升级任务：插件设置，worker 线程在 run() 循环中取出执行
         self._upgrade_task: Optional[object] = None
@@ -124,14 +136,23 @@ class CANWorker(QObject):
         return True
 
     # ---------- 生命周期 ---------- #
+    def request_stop(self):
+        """Request shutdown without waiting for the current USB operation."""
+        with QMutexLocker(self._mutex):
+            self._stop_requested = True
+            self._running = False
+            self._connected = False
+
     @Slot()
     def connect(self):
-        if self._connected:
+        if self._connected or self._stop_requested:
             return
         try:
             logger.info("打开设备: bitrate=%d fd=%s", self.bitrate, self.fd_mode)
             self._bus = ZDTCanable(**self._device_selector)
             self._bus.open()
+            if self._stop_requested:
+                return
             self._bus.set_bitrate(self.bitrate, sample_point=self.sample_point)
 
             # 查询固件版本
@@ -158,11 +179,16 @@ class CANWorker(QObject):
                     self._bus.fd_mode = True
                     logger.info("启用 FD 模式: data_bitrate=%s", self.data_bitrate)
 
+            if self._stop_requested:
+                return
             self._bus.start()
+            with QMutexLocker(self._mutex):
+                if self._stop_requested:
+                    return
+                self._connected = True
+                self._running = True
             self.timing_configured.emit(self._bus.get_bit_timing(),
                                         self._bus.get_bit_timing(data_phase=True))
-            self._connected = True
-            self._running   = True
             logger.info("CAN 控制器已启动")
             # 诊断：读取错误寄存器，帮助用户判断物理层是否正常
             try:
@@ -175,8 +201,9 @@ class CANWorker(QObject):
                         )
             except Exception:
                 pass
-            self.state_changed.emit(True, f"{_('Status.ConnectedAt')} {self.bitrate:,} bps")
-            self.device_details.emit(ver or "", board)
+            if self._running:
+                self.state_changed.emit(True, f"{_('Status.ConnectedAt')} {self.bitrate:,} bps")
+                self.device_details.emit(ver or "", board)
         except Exception as e:
             logger.exception("连接失败: %s", e)
             if self._bus is not None:
@@ -185,9 +212,8 @@ class CANWorker(QObject):
                 except Exception:
                     logger.exception("连接失败后释放 USB 资源失败")
             self._bus = None
-            self._connected = False
-            self.error.emit(f"{_('Error.ConnectFailed')}: {e}")
-            self.state_changed.emit(False, _("Status.Disconnected"))
+            self.request_stop()
+            self._disconnect_reason = f"{_('Error.ConnectFailed')}: {e}"
 
     def take_batch(self, max_frames: Optional[int] = None):
         """取出并清空接收缓冲。
@@ -265,12 +291,26 @@ class CANWorker(QObject):
             self.error.emit(_("Error.NotConnected"))
             return
         with QMutexLocker(self._send_mutex):
-            self._send_queue.append(frame)
+            if not self._connected:
+                return
+            if len(self._send_queue) < MAX_TX_PENDING:
+                self._send_queue.append(frame)
+                return
+            if self._send_queue_full:
+                return
+            self._send_queue_full = True
+        logger.warning("CAN 发送队列已满（%d 帧）", MAX_TX_PENDING)
+        self.error.emit(_("Error.SendQueueFull"))
 
-    def send_latest(self, frame: CANFrame, max_queue_age: float):
-        if self._connected:
-            with QMutexLocker(self._send_mutex):
-                self._latest_frames[id(frame)] = (frame, time.monotonic() + max_queue_age)
+    def send_latest(self, frame: CANFrame, max_queue_age: float, *, interval_ms: int | None = None):
+        with QMutexLocker(self._send_mutex):
+            if not self._connected:
+                return
+            deadline = time.monotonic() + max_queue_age
+            self._latest_frames[id(frame)] = (frame, deadline)
+            # Keep short reads between timer ticks, even when the queue is empty.
+            if interval_ms is not None and interval_ms / 1000 < RX_TIMEOUT:
+                self._fast_rx_until = max(self._fast_rx_until, deadline)
 
     def cancel_latest(self, frame: CANFrame):
         with QMutexLocker(self._send_mutex):
@@ -280,15 +320,19 @@ class CANWorker(QObject):
         """在 run() 循环中调用，从队列取出帧并实际发送（子线程上下文）。"""
         if not self._send_queue and not self._latest_frames:
             return
-        # 批量取出，减少锁竞争
+        # 限制单轮发送数量，使接收、回显和断开请求能及时处理。
         with QMutexLocker(self._send_mutex):
-            pending = list(self._send_queue)
-            self._send_queue.clear()
+            pending = [self._send_queue.popleft()
+                       for _ in range(min(TX_BATCH_SIZE, len(self._send_queue)))]
+            if not self._send_queue:
+                self._send_queue_full = False
         for frame in pending:
             if not self._running or self._bus is None:
                 break
             self._transmit(frame)
         with QMutexLocker(self._send_mutex):
+            if self._send_queue:
+                return
             cyclic = tuple(self._latest_frames.values())
             self._latest_frames.clear()
         for frame, deadline in cyclic:
@@ -301,13 +345,27 @@ class CANWorker(QObject):
         frame.is_tx = True
         frame.timestamp = time.time()
         try:
-            self._bus.send(frame)
+            self._bus.send(frame, timeout=TX_TIMEOUT_MS)
         except Exception as error:
-            self._report_io_failure("TX", error, can_id=frame.can_id)
+            self._handle_io_failure("TX", error, can_id=frame.can_id)
             return
         self._note_io_success("TX")
         with QMutexLocker(self._buffer_mutex):
             self._frame_buffer.append(frame)
+
+    def _handle_io_failure(self, direction: str, error: Exception, *, can_id: int | None = None):
+        if not self._running:
+            return
+        self._report_io_failure(direction, error, can_id=can_id)
+        if isinstance(error, TxEchoExhaustedError):
+            self._disconnect_reason = _("Error.TxEchoExhausted")
+        elif isinstance(error, USBError) and (
+            error.backend_error_code == -4 or error.errno == errno.ENODEV
+        ):
+            self._disconnect_reason = _("Error.USBDeviceLost")
+        else:
+            return
+        self.request_stop()
 
     def _report_io_failure(self, direction: str, error: Exception, *, can_id: int | None = None):
         now = time.monotonic()
@@ -338,13 +396,25 @@ class CANWorker(QObject):
     def set_upgrade_task(self, task) -> None:
         """主线程调用：设置升级任务。worker 循环在下次迭代时取出执行。"""
         with QMutexLocker(self._upgrade_task_mutex):
+            if self._stop_requested:
+                raise RuntimeError(_("Error.NotConnected"))
             self._upgrade_task = task
 
     @Slot()
     def run(self):
+        try:
+            self._run_loop()
+        except Exception as error:
+            logger.exception("CAN 工作线程异常退出")
+            self._disconnect_reason = f"{_('Error.ReceiveError')}: {error}"
+        finally:
+            self._close_bus()
+
+    def _run_loop(self):
         window_s = 1.0
         frame_times: deque = deque(maxlen=2000)
         last_stats_emit = 0.0
+        rx_failure_since = None
 
         while self._running and self._bus is not None:
             # ── 检查是否有升级任务需要执行 ──
@@ -360,14 +430,26 @@ class CANWorker(QObject):
 
             # 处理主线程投递的发送请求
             self._process_send_queue()
+            if not self._running:
+                break
 
             try:
-                frame = self._bus.receive(timeout=0.01)
+                timeout = FAST_RX_TIMEOUT if time.monotonic() < self._fast_rx_until else RX_TIMEOUT
+                frame = self._bus.receive(timeout=timeout)
             except Exception as error:
                 if self._running:
-                    self._report_io_failure("RX", error)
-                time.sleep(0.1)
+                    self._handle_io_failure("RX", error)
+                if self._running:
+                    now = time.monotonic()
+                    if rx_failure_since is None:
+                        rx_failure_since = now
+                    elif now - rx_failure_since >= RX_FAILURE_TIMEOUT:
+                        self._disconnect_reason = _("Error.USBReceiveUnavailable")
+                        self.request_stop()
+                    if self._running:
+                        time.sleep(0.1)
                 continue
+            rx_failure_since = None
             if self._running:
                 self._note_io_success("RX")
 
@@ -433,7 +515,14 @@ class CANWorker(QObject):
                     self.bus_stats.emit(load, fps)
                     last_stats_emit = now
 
-        # cleanup: 停止 CAN 控制器并释放 USB 资源
+    def _close_bus(self):
+        self.request_stop()
+        with QMutexLocker(self._send_mutex):
+            self._send_queue.clear()
+            self._latest_frames.clear()
+        with QMutexLocker(self._upgrade_task_mutex):
+            self._upgrade_task = None
+        # 停止 CAN 控制器并释放 USB 资源
         if self._bus is not None:
             logger.debug("cleaning up USB bus...")
             try:
@@ -446,6 +535,6 @@ class CANWorker(QObject):
             if failure.suppressed:
                 logger.info("%s 结束（已省略 %d 条后续错误）", direction, failure.suppressed)
         self._io_failures.clear()
-        self.state_changed.emit(False, _("Status.Disconnected"))
+        self.state_changed.emit(False, self._disconnect_reason or _("Status.Disconnected"))
 
 

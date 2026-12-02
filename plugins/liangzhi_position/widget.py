@@ -7,14 +7,17 @@ import struct
 import time
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer
+from PySide6.QtGui import QFontDatabase
+from PySide6.QtSerialPort import QSerialPortInfo
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
-    QPushButton, QSlider, QSpinBox, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout,
+    QLabel, QPushButton, QSizePolicy, QSlider, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from cangui.i18n import _
 from cangui.plugin_ui import FlowLayout
 from plugins.liangzhi_motor import protocol as can
+from .qj886 import Qj886Link
 from .recorder import CsvRecorder
 
 
@@ -32,6 +35,28 @@ def _row(*widgets):
     for widget in widgets:
         layout.addWidget(widget)
     return layout
+
+
+def _readout(example="", *, numeric=True):
+    label = QLabel("—", textFormat=Qt.TextFormat.PlainText)
+    label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+    if numeric:
+        font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        font.setPointSizeF(label.font().pointSizeF())
+        label.setFont(font)
+        label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    label.setMinimumWidth(label.fontMetrics().horizontalAdvance(example))
+    return label
+
+
+def _set_readout(label, text):
+    if label.text() != text:
+        label.setText(text)
+
+
+def _readout_number(value, decimals):
+    text = f"{value:.{decimals}f}"
+    return text if len(text) <= 11 else f"{value:.{decimals}e}"
 
 
 class AxisPanel(QGroupBox):
@@ -69,17 +94,44 @@ class AxisPanel(QGroupBox):
         self._drag_timer.timeout.connect(self._flush_slider)
 
         root = QVBoxLayout(self)
-        self.axis_state = QLabel(wordWrap=True)
-        self.feedback = QLabel(wordWrap=True)
-        self.current_feedback = QLabel(wordWrap=True)
-        self.torque_feedback = QLabel(wordWrap=True)
-        root.addWidget(self.axis_state)
-        root.addWidget(self.feedback)
-        root.addWidget(self.current_feedback)
-        root.addWidget(self.torque_feedback)
+        self.readouts = {}
+        feedback = QGridLayout(horizontalSpacing=6, verticalSpacing=2)
+        rows = (
+            (("AxisState", "Closed loop (8)"), ("AxisFault", "0xFFFFFFFF")),
+            (("PositionFeedback", "-99999.9999"), ("VelocityFeedback", "-99999.9999")),
+            (("CurrentTarget", "-999.999"), ("CurrentActual", "-999.999")),
+            (("TorqueTarget", "-999.999"), ("TorqueActual", "-999.999")),
+        )
+        for row, pair in enumerate(rows):
+            for column, (key, example) in enumerate(pair):
+                value = self.readouts[key] = _readout(example, numeric=key != "AxisState")
+                name = self._label(key)
+                if column:
+                    name.setIndent(6)
+                feedback.addWidget(name, row, column * 2)
+                feedback.addWidget(value, row, column * 2 + 1)
+        feedback.setColumnStretch(1, 1)
+        feedback.setColumnStretch(3, 1)
+        root.addLayout(feedback)
         root.addLayout(_row(self._button("ReadFeedback", self._read_feedback)))
         self.gear_ratio = _spin(0.001, 1e6, self.DEFAULT_RATIO)
         root.addLayout(_row(self._label("GearRatio"), self.gear_ratio))
+
+        self.drive_speed_limit = _spin(0, self.SPEED_LIMIT, step=0.1)
+        self.current_limit = _spin(0, 1000, step=0.1)
+        apply_limits = self._button("ApplyDriveLimits", self._set_drive_limits)
+        limits = QGridLayout(horizontalSpacing=4, verticalSpacing=2)
+        fields = (("DriveCurrentLimit", self.current_limit), ("DriveSpeedLimit", self.drive_speed_limit))
+        for row, (key, editor) in enumerate(fields):
+            self._translations.append(lambda editor=editor: editor.setSpecialValueText(tr("LimitUnset")))
+            label = self._label(key)
+            label.setBuddy(editor)
+            limits.addWidget(label, row, 0)
+            limits.addWidget(editor, row, 1)
+        limits.addWidget(apply_limits, 0, 2, 2, 1, Qt.AlignmentFlag.AlignVCenter)
+        limits.setColumnStretch(3, 1)
+        self._translations.append(lambda: apply_limits.setToolTip(tr("DriveLimitsHint")))
+        root.addLayout(limits)
 
         self.mode = QComboBox()
         modes = (("Filtered", 3), ("Direct", 1), ("Trapezoidal", 5))
@@ -140,6 +192,7 @@ class AxisPanel(QGroupBox):
             "torque_nm": self.torque, "trajectory_rpm": self.trajectory_speed, "jog_deg": self.jog_step,
             "slider_min_deg": self.slider_min, "slider_max_deg": self.slider_max,
             "reciprocal_rpm": self.reciprocal_speed,
+            "drive_speed_limit_rpm": self.drive_speed_limit, "drive_current_limit_a": self.current_limit,
         }
         self._restore_settings()
         self.slider.valueChanged.connect(self._slider_changed)
@@ -254,6 +307,15 @@ class AxisPanel(QGroupBox):
 
     def _set_speed(self):
         self._action(0x11, self.trajectory_speed.value() * self._rotor_revs_per_rpm())
+
+    def _set_drive_limits(self):
+        speed = self.drive_speed_limit.value()
+        current = self.current_limit.value()
+        if speed <= 0 or current <= 0:
+            self._set_status("DriveLimitsMissing")
+            return
+        if self._send(0x0F, speed * self._rotor_revs_per_rpm(), current):
+            self._set_status("DriveLimitsQueued", speed=speed, current=current)
 
     def _rotor_turns_per_deg(self):
         return self.gear_ratio.value() / 360.0
@@ -537,24 +599,27 @@ class AxisPanel(QGroupBox):
                 return values
 
     def _show_feedback(self):
-        if self._heartbeat is None:
-            self.axis_state.setText(tr("Waiting"))
-        else:
+        state = tr("Waiting")
+        fault = "—"
+        if self._heartbeat is not None:
             error, state = self._heartbeat
             label = {1: "StateIdle", 8: "StateClosed"}.get(state)
-            self.axis_state.setText(tr("AxisState").format(state=tr(label) if label else state, error=error))
-        if self._position is None:
-            self.feedback.clear()
-        else:
-            factor = self._rotor_turns_per_deg()
-            self.feedback.setText(tr("Feedback").format(position=self._position[0] / factor,
-                                                        velocity=self._position[1] / self._rotor_revs_per_rpm()))
-        for label, values, key in ((self.current_feedback, self._current, "CurrentFeedback"),
-                                   (self.torque_feedback, self._torque, "TorqueFeedback")):
-            target, actual = ("—", "—")
-            if values is not None:
-                target, actual = (f"{value:.3f}" for value in values)
-            label.setText(tr(key).format(target=target, actual=actual))
+            state = tr(label) if label else str(state)
+            fault = f"0x{error:08X}"
+        _set_readout(self.readouts["AxisState"], state)
+        _set_readout(self.readouts["AxisFault"], fault)
+        position = None
+        if self._position is not None:
+            position = (self._position[0] / self._rotor_turns_per_deg(),
+                        self._position[1] / self._rotor_revs_per_rpm())
+        for keys, values, decimals in (
+            (("PositionFeedback", "VelocityFeedback"), position, 4),
+            (("CurrentTarget", "CurrentActual"), self._current, 3),
+            (("TorqueTarget", "TorqueActual"), self._torque, 3),
+        ):
+            text = ("—", "—") if values is None else (_readout_number(value, decimals) for value in values)
+            for key, value in zip(keys, text):
+                _set_readout(self.readouts[key], value)
 
     def refresh_language(self):
         self.setTitle(tr("Motor").format(node=self.node))
@@ -568,6 +633,12 @@ class AxisPanel(QGroupBox):
 class PositionPanel(QWidget):
     TRANSPORTS = ("Classic", "Fd", "Brs")
     TRANSPORT_KEY = "liangzhi_position.transport"
+    IMU_PORT_KEY = "liangzhi_position.qj886_port"
+    IMU_BAUD_KEY = "liangzhi_position.qj886_baud"
+    IMU_ADDRESS_KEY = "liangzhi_position.qj886_address"
+    IMU_FREQUENCY_KEY = "liangzhi_position.qj886_hz"
+    IMU_BAUD_RATES = (1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200)
+    IMU_ANGLES = ("ImuPitch", "ImuRoll", "ImuYaw")
 
     def __init__(self, ctx):
         super().__init__()
@@ -605,6 +676,7 @@ class PositionPanel(QWidget):
         self.acquisition_status = QLabel(wordWrap=True)
         root.addLayout(_row(self.frequency_label, self.frequency, self.poll_enabled, self.record_button))
         root.addWidget(self.acquisition_status)
+        root.addWidget(self._build_imu_controls())
         columns = QHBoxLayout()
         self.axes = {node: AxisPanel(node, ctx, self.transport.currentData) for node in (1, 2)}
         for axis in self.axes.values():
@@ -636,6 +708,147 @@ class PositionPanel(QWidget):
         self.ctx.set_setting("liangzhi_position.sample_hz", self.frequency.value())
         self._next_poll = 0
         self._update_acquisition()
+
+    def _build_imu_controls(self):
+        self._imu = Qj886Link(self)
+        self._imu.sample.connect(self._on_imu_sample)
+        self._imu.status_changed.connect(self._on_imu_status)
+        self._imu_display_timer = QTimer(self, interval=40, singleShot=True, timerType=Qt.TimerType.PreciseTimer)
+        self._imu_display_timer.timeout.connect(self._show_imu_sample)
+        self._imu_status = "ImuDisconnected", ""
+        self._imu_sample = None
+        self._imu_yaw_zero = None
+        self.imu_group = QGroupBox()
+        self.imu_port_label = QLabel()
+        self.imu_port = QComboBox(sizeAdjustPolicy=QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.imu_scan = QPushButton(clicked=self._scan_imu_ports)
+        self.imu_baud_label = QLabel()
+        self.imu_baud = QComboBox()
+        for baud in self.IMU_BAUD_RATES:
+            self.imu_baud.addItem(str(baud), baud)
+        saved_baud = self.ctx.get_setting(self.IMU_BAUD_KEY, 115200)
+        baud = saved_baud if type(saved_baud) is int and saved_baud in self.IMU_BAUD_RATES else 115200
+        self.imu_baud.setCurrentIndex(self.imu_baud.findData(baud))
+        self.imu_address_label = QLabel()
+        self.imu_address = QSpinBox(minimum=1, maximum=247, keyboardTracking=False)
+        saved_address = self.ctx.get_setting(self.IMU_ADDRESS_KEY, 10)
+        self.imu_address.setValue(saved_address if type(saved_address) is int and 1 <= saved_address <= 247 else 10)
+        self.imu_frequency_label = QLabel()
+        self.imu_frequency = QSpinBox(minimum=1, maximum=Qj886Link.MAX_FREQUENCY, suffix=" Hz",
+                                      keyboardTracking=False)
+        saved_frequency = self.ctx.get_setting(self.IMU_FREQUENCY_KEY, 10)
+        if type(saved_frequency) is not int or not 1 <= saved_frequency <= Qj886Link.MAX_FREQUENCY:
+            saved_frequency = 10
+        self.imu_frequency.setValue(saved_frequency)
+        self.imu_button = QPushButton(clicked=self._toggle_imu)
+        self.imu_names = [QLabel() for _ in self.IMU_ANGLES]
+        self.imu_values = [_readout("-360.000") for _ in self.IMU_ANGLES]
+        self.imu_zero_yaw = QPushButton(enabled=False, clicked=self._zero_imu_yaw)
+        self.imu_status = _readout(numeric=False)
+        layout = QVBoxLayout(self.imu_group)
+        layout.setSpacing(2)
+        layout.addLayout(_row(self.imu_port_label, self.imu_port, self.imu_scan, self.imu_baud_label,
+                              self.imu_baud, self.imu_address_label, self.imu_address,
+                              self.imu_frequency_label, self.imu_frequency, self.imu_button))
+        readouts = QHBoxLayout()
+        readouts.setSpacing(6)
+        for name, value in zip(self.imu_names, self.imu_values):
+            value.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            value.setFixedWidth(value.minimumWidth())
+            readouts.addWidget(name)
+            readouts.addWidget(value)
+            readouts.addSpacing(6)
+        readouts.addWidget(self.imu_zero_yaw)
+        readouts.addWidget(self.imu_status, 1)
+        layout.addLayout(readouts)
+        self._scan_imu_ports()
+        self.imu_port.currentIndexChanged.connect(self._imu_port_changed)
+        self.imu_baud.currentIndexChanged.connect(
+            lambda: self.ctx.set_setting(self.IMU_BAUD_KEY, self.imu_baud.currentData()))
+        self.imu_address.valueChanged.connect(lambda value: self.ctx.set_setting(self.IMU_ADDRESS_KEY, value))
+        self.imu_frequency.valueChanged.connect(self._imu_frequency_changed)
+        return self.imu_group
+
+    def _scan_imu_ports(self):
+        saved = self.ctx.get_setting(self.IMU_PORT_KEY, "")
+        with QSignalBlocker(self.imu_port):
+            self.imu_port.clear()
+            self.imu_port.addItem(tr("ImuSelectPort"), "")
+            for name in sorted(port.portName() for port in QSerialPortInfo.availablePorts()):
+                self.imu_port.addItem(name, name)
+            self.imu_port.setCurrentIndex(max(0, self.imu_port.findData(saved) if isinstance(saved, str) else 0))
+        self._refresh_imu()
+
+    def _imu_port_changed(self):
+        self.ctx.set_setting(self.IMU_PORT_KEY, self.imu_port.currentData())
+        self._refresh_imu()
+
+    def _imu_frequency_changed(self, frequency):
+        self.ctx.set_setting(self.IMU_FREQUENCY_KEY, frequency)
+        self._imu.set_frequency(frequency)
+
+    def _toggle_imu(self):
+        if self._imu.is_open():
+            self.close_imu()
+        elif self.imu_port.currentData():
+            self._imu.open(self.imu_port.currentData(), self.imu_baud.currentData(),
+                           self.imu_address.value(), self.imu_frequency.value())
+
+    def close_imu(self):
+        self._imu.close()
+
+    def _on_imu_status(self, status, detail):
+        self._imu_status = status, detail
+        if status != "ImuReceiving":
+            self.imu_zero_yaw.setEnabled(False)
+        if status in ("ImuWaiting", "ImuDisconnected", "ImuSerialError"):
+            self._imu_display_timer.stop()
+            self._imu_sample = None
+            self._imu_yaw_zero = None
+            self._show_imu_sample()
+        self._refresh_imu()
+
+    def _on_imu_sample(self, timestamp, angles):
+        first_sample = self._imu_sample is None
+        self._imu_sample = angles
+        if self._recorder is not None:
+            self._recorder.add_angles(self._adjusted_imu_angles(), timestamp)
+        self.imu_zero_yaw.setEnabled(True)
+        if first_sample:
+            self._show_imu_sample()
+        if not self._imu_display_timer.isActive():
+            self._imu_display_timer.start()
+
+    def _zero_imu_yaw(self):
+        if self.imu_zero_yaw.isEnabled():
+            self._imu_yaw_zero = self._imu_sample[2]
+            self._show_imu_sample()
+
+    def _adjusted_imu_angles(self):
+        pitch, roll, yaw = self._imu_sample
+        if self._imu_yaw_zero is not None:
+            yaw = (yaw - self._imu_yaw_zero + 180.0) % 360.0 - 180.0
+        return pitch, roll, yaw
+
+    def _show_imu_sample(self):
+        values = ("—",) * 3
+        if self._imu_sample is not None:
+            values = (f"{value:.3f}" for value in self._adjusted_imu_angles())
+        for label, value in zip(self.imu_values, values):
+            _set_readout(label, value)
+
+    def _refresh_imu(self):
+        connected = self._imu.is_open()
+        for widget in (self.imu_port, self.imu_scan, self.imu_baud, self.imu_address):
+            widget.setEnabled(not connected)
+        self.imu_button.setEnabled(connected or bool(self.imu_port.currentData()))
+        self.imu_button.setText(tr("ImuClose" if connected else "ImuOpen"))
+        status, detail = self._imu_status
+        message = tr(status).format(detail=detail)
+        if self._imu_sample is not None and status in ("ImuTimeout", "ImuModbusError", "ImuInvalidAngles"):
+            message = tr("ImuLastSample").format(status=message)
+        _set_readout(self.imu_status, message)
+        self.imu_status.setToolTip(message)
 
     def _update_acquisition(self):
         self.poll_enabled.setText(tr("EnablePolling"))
@@ -744,10 +957,10 @@ class PositionPanel(QWidget):
             node, command = divmod(frame.can_id, 0x20)
             if node in self.axes and command in (0x01, 0x09, 0x14, 0x1C):
                 axis = self.axes[node]
-                values = axis.receive(command, frame.data, frame.timestamp or time.time())
+                timestamp = frame.timestamp or time.time()
+                values = axis.receive(command, frame.data, timestamp)
                 if self._recorder is not None and values is not None:
-                    self._recorder.add(node, command, values, axis.gear_ratio.value(),
-                                       frame.timestamp or time.time())
+                    self._recorder.add(node, command, values, axis.gear_ratio.value(), timestamp)
                 updated.add(node)
         for node in updated:
             self.axes[node]._show_feedback()
@@ -763,6 +976,19 @@ class PositionPanel(QWidget):
         for axis in self.axes.values():
             axis.refresh_language()
         self.frequency_label.setText(tr("SamplingFrequency"))
+        self.imu_group.setTitle(tr("ImuTitle"))
+        self.imu_port_label.setText(tr("ImuPort"))
+        self.imu_port.setItemText(0, tr("ImuSelectPort"))
+        self.imu_scan.setText(tr("ImuScan"))
+        self.imu_baud_label.setText(tr("ImuBaud"))
+        self.imu_address_label.setText(tr("ImuAddress"))
+        self.imu_frequency_label.setText(tr("ImuFrequency"))
+        self.imu_frequency.setToolTip(tr("ImuFrequencyHint"))
+        self.imu_zero_yaw.setText(tr("ImuZeroYaw"))
+        self.imu_zero_yaw.setToolTip(tr("ImuZeroYawHint"))
+        for label, key in zip(self.imu_names, self.IMU_ANGLES):
+            label.setText(tr(key))
+        self._refresh_imu()
         self._update_acquisition()
         if self._acquisition_status:
             key, values = self._acquisition_status

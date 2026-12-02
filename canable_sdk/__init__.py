@@ -22,6 +22,7 @@ if _sys.platform == "win32":
 from .driver import ZDTCanable, CANableCommandError  # noqa: E402
 from .bitrate import BitTiming  # noqa: E402
 from .frame import CANFrame  # noqa: E402
+from .protocol import TxEchoExhaustedError  # noqa: E402
 from .constants import logger, CANABLE_VID, CANABLE_PID, FRM_FDF, FRM_BRS, FRM_ESI  # noqa: E402
 
 __version__ = "0.1.0"
@@ -31,6 +32,7 @@ __all__ = [
     "CANableCommandError",
     "BitTiming",
     "CANFrame",
+    "TxEchoExhaustedError",
     "logger",
     "CANABLE_VID", "CANABLE_PID",
 ]

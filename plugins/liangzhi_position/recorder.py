@@ -23,6 +23,7 @@ class CsvRecorder:
                 "位置（°）", "速度（RPM）", "实测电流（A）", "实际扭矩（N·m）",
                 "位置接收时间", "电流接收时间", "扭矩接收时间",
             ))
+        fields.extend(("QJ886 Pitch（°）", "QJ886 Roll（°）", "QJ886 Yaw（°）", "QJ886接收时间"))
         try:
             self._writer.writerow(fields)
             self._file.flush()
@@ -31,6 +32,14 @@ class CsvRecorder:
             raise
 
     def add(self, node, command, values, ratio, timestamp):
+        if command == 0x09:
+            values = values[0] * 360.0 / ratio, values[1] * 60.0 / ratio
+        self._add_sample((node, command), values, timestamp)
+
+    def add_angles(self, angles, timestamp):
+        self._add_sample("angles", angles, timestamp)
+
+    def _add_sample(self, key, values, timestamp):
         elapsed = timestamp - self.started_at
         if not math.isfinite(elapsed) or elapsed < 0:
             return
@@ -38,11 +47,9 @@ class CsvRecorder:
         if window < self.rows:
             return
         bucket = self._windows.setdefault(window, {})
-        previous = bucket.get((node, command))
+        previous = bucket.get(key)
         if previous is None or elapsed >= previous[0]:
-            if command == 0x09:
-                values = values[0] * 360.0 / ratio, values[1] * 60.0 / ratio
-            bucket[node, command] = elapsed, values
+            bucket[key] = elapsed, values
 
     def flush(self, *, final=False):
         elapsed = time.monotonic() - self._started_monotonic
@@ -63,6 +70,8 @@ class CsvRecorder:
                 row.extend((current[1][1] if current else "", torque[1][1] if torque else ""))
                 row.extend(self._absolute_time(value[0]) if value else ""
                            for value in (position, current, torque))
+            angles = bucket.get("angles")
+            row.extend((*angles[1], self._absolute_time(angles[0])) if angles else ("", "", "", ""))
             self._writer.writerow(row)
             self._windows.pop(self.rows, None)
             self.rows += 1

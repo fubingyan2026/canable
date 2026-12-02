@@ -10,7 +10,7 @@ import sys
 import time
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFrame,
                                 QGridLayout, QGroupBox, QHBoxLayout, QLabel,
@@ -75,7 +75,7 @@ WAVE_LOG_HEADER = ["cycle", "elapsed_s", "cmd_max_deg", "kp", "kd",
                    "primary_fb_deg", "mirror_fb_deg",
                    "primary_err_deg", "mirror_err_deg"]
 
-# 随机往复：每周期在上限角内随机取幅值，下限为上限的该比例（避免幅度过小看不出运动）
+# 随机往复：每周期从配置行程的 20%~100% 中选取行程长度。
 WAVE_RAND_MIN_FRAC = 0.2
 
 # 力矩满量程默认值（±30 Nm ↔ raw 0..4095）与合法下限
@@ -97,6 +97,7 @@ class _ConfigStore:
         "dev_id": 1,
         "mirror": True,
         "mirror_id": 2,
+        "target_min": 0.0,
         "target_max": 35.0,
         "enable": True,
         "brake": True,
@@ -114,12 +115,11 @@ class _ConfigStore:
         "tq_raw_enable": False,
         "tq_raw": 2048,
         "tq_zero_mode": "offset",
-        "mit_continuous": False,
         "mit_interval": 20,
         "slew_dps": DEFAULT_SLEW_DPS,
-        "auto_clear": False,
         "clear_interval": 10,
         "wave_amp": 30.0,
+        "wave_min": 0.0,
         "wave_period": 3.0,
         "wave_hold_hi": 5.0,
         "wave_hold_lo": 5.0,
@@ -159,7 +159,7 @@ class JuxieMotorPanel(QWidget):
         self._wave_on = False
         self._wave_t0 = 0.0
         self._wave_rand = False          # 随机幅值模式
-        self._wave_amp_cur = 0.0         # 本周期的实际幅值（随机模式下每周期重取）
+        self._wave_fraction = 1.0       # 随机模式下每周期重取行程比例
         self._wave_cur_idx = -1
         self._wave_log_file = None
         self._wave_log_rows = 0
@@ -214,7 +214,7 @@ class JuxieMotorPanel(QWidget):
         self._clear_release_timer.setInterval(CLEAR_BURST_MS)
         self._clear_release_timer.timeout.connect(self._on_clear_release)
 
-        # 周期往复（0° ↔ 上限角）
+        # 周期往复（下限角 ↔ 上限角）
         self._wave_timer = QTimer(self)
         self._wave_timer.setInterval(int(self._cfg.get("wave_interval")))
         self._wave_timer.timeout.connect(self._on_wave_tick)
@@ -302,32 +302,35 @@ class JuxieMotorPanel(QWidget):
         style.set_text_color(self._id_label, style.FG_DIM)
         g.addWidget(self._id_label, 0, 6, 1, 2)
 
+        self._target_min_label = QLabel(_("Juxie.TargetMin"))
         self._target_max_label = QLabel(_("Juxie.TargetMax"))
-        g.addWidget(self._target_max_label, 1, 0)
+        self._target_min_spin = _FloatSpin()
         self._target_max_spin = _FloatSpin()
-        self._target_max_spin.setRange(0.1, 360.0)
-        self._target_max_spin.setDecimals(1)
-        self._target_max_spin.setSingleStep(1.0)
-        self._target_max_spin.setValue(35.0)
-        self._target_max_spin.valueChanged.connect(self._on_target_max_changed)
-        g.addWidget(self._target_max_spin, 1, 1)
-        g.addWidget(self._unit_label(_("Juxie.Unit.Deg")), 1, 2)
+        for col, label, spin in ((0, self._target_min_label, self._target_min_spin),
+                                 (3, self._target_max_label, self._target_max_spin)):
+            spin.setDecimals(1)
+            spin.setSingleStep(1.0)
+            spin.setKeyboardTracking(False)
+            spin.valueChanged.connect(self._on_target_limits_changed)
+            g.addWidget(label, 1, col)
+            g.addWidget(spin, 1, col + 1)
+            g.addWidget(self._unit_label(_("Juxie.Unit.Deg")), 1, col + 2)
 
         self._auto_req_chk = QCheckBox(_("Juxie.AutoRequest"))
         self._auto_req_chk.toggled.connect(self._on_auto_req_changed)
-        g.addWidget(self._auto_req_chk, 1, 3)
+        g.addWidget(self._auto_req_chk, 2, 3)
         self._req_label = QLabel(_("Juxie.ReqInterval"))
-        g.addWidget(self._req_label, 1, 4)
+        g.addWidget(self._req_label, 2, 4)
         self._req_spin = _IntSpin()
         self._req_spin.setRange(10, 5000)
         self._req_spin.setSingleStep(10)
         self._req_spin.setValue(100)
         self._req_spin.valueChanged.connect(self._on_req_interval_changed)
-        g.addWidget(self._req_spin, 1, 5)
-        g.addWidget(self._unit_label(_("Juxie.Unit.Ms")), 1, 6)
+        g.addWidget(self._req_spin, 2, 5)
+        g.addWidget(self._unit_label(_("Juxie.Unit.Ms")), 2, 6)
         self._sync_btn = QPushButton(_("Juxie.RequestFeedback"))
         self._sync_btn.clicked.connect(self._on_request_feedback)
-        g.addWidget(self._sync_btn, 1, 7)
+        g.addWidget(self._sync_btn, 2, 7)
         g.setColumnStretch(2, 1)
         return box
 
@@ -722,7 +725,7 @@ class JuxieMotorPanel(QWidget):
         self._mit_cont_chk.setChecked(False)
         self._stop_mit()
         if self._wave_on:
-            self._stop_wave(send_zero=False)
+            self._stop_wave(return_to_lower=False)
         if self._auto_clear_chk.isChecked():
             self._auto_clear_chk.setChecked(False)
         self._stop_clear()
@@ -848,37 +851,40 @@ class JuxieMotorPanel(QWidget):
         g.setHorizontalSpacing(6)
         g.setVerticalSpacing(3)
 
+        self._wave_min_label = self._grid_label("Juxie.WaveMin")
         self._wave_amp_label = self._grid_label("Juxie.WaveAmp")
-        g.addWidget(self._wave_amp_label, 0, 0)
+        self._wave_min_spin = _FloatSpin()
         self._wave_amp_spin = _FloatSpin()
-        self._wave_amp_spin.setRange(0.1, 360.0)
-        self._wave_amp_spin.setDecimals(1)
-        self._wave_amp_spin.setSingleStep(1.0)
-        self._wave_amp_spin.setValue(30.0)
-        self._wave_amp_spin.valueChanged.connect(self._on_wave_param_changed)
-        g.addWidget(self._wave_amp_spin, 0, 1)
-        g.addWidget(self._unit_label(_("Juxie.Unit.Deg")), 0, 2)
+        for col, label, spin in ((0, self._wave_min_label, self._wave_min_spin),
+                                 (3, self._wave_amp_label, self._wave_amp_spin)):
+            spin.setDecimals(1)
+            spin.setSingleStep(1.0)
+            spin.setKeyboardTracking(False)
+            spin.valueChanged.connect(self._on_wave_limits_changed)
+            g.addWidget(label, 0, col)
+            g.addWidget(spin, 0, col + 1)
+            g.addWidget(self._unit_label(_("Juxie.Unit.Deg")), 0, col + 2)
 
         self._wave_period_label = self._grid_label("Juxie.WavePeriod")
-        g.addWidget(self._wave_period_label, 0, 3)
+        g.addWidget(self._wave_period_label, 0, 6)
         self._wave_period_spin = _FloatSpin()
         self._wave_period_spin.setRange(0.1, 600.0)
         self._wave_period_spin.setDecimals(2)
         self._wave_period_spin.setSingleStep(0.1)
         self._wave_period_spin.setValue(3.0)
         self._wave_period_spin.valueChanged.connect(self._on_wave_param_changed)
-        g.addWidget(self._wave_period_spin, 0, 4)
-        g.addWidget(self._unit_label(_("Juxie.Unit.S")), 0, 5)
+        g.addWidget(self._wave_period_spin, 0, 7)
+        g.addWidget(self._unit_label(_("Juxie.Unit.S")), 0, 8)
 
         self._wave_iv_label = self._grid_label("Juxie.WaveInterval")
-        g.addWidget(self._wave_iv_label, 0, 6)
+        g.addWidget(self._wave_iv_label, 1, 6)
         self._wave_iv_spin = _IntSpin()
         self._wave_iv_spin.setRange(2, 1000)
         self._wave_iv_spin.setSingleStep(1)
         self._wave_iv_spin.setValue(10)
         self._wave_iv_spin.valueChanged.connect(self._on_wave_interval_changed)
-        g.addWidget(self._wave_iv_spin, 0, 7)
-        g.addWidget(self._unit_label(_("Juxie.Unit.Ms")), 0, 8)
+        g.addWidget(self._wave_iv_spin, 1, 7)
+        g.addWidget(self._unit_label(_("Juxie.Unit.Ms")), 1, 8)
 
         self._wave_hold_hi_label = self._grid_label("Juxie.WaveHoldHi")
         g.addWidget(self._wave_hold_hi_label, 1, 0)
@@ -910,26 +916,26 @@ class JuxieMotorPanel(QWidget):
         self._wave_rnd_btn.clicked.connect(self._on_wave_rand_toggle)
         wrow.addWidget(self._wave_rnd_btn)
         wrow.addStretch(1)
-        g.addLayout(wrow, 1, 6, 1, 3)
+        g.addLayout(wrow, 2, 0, 1, 9)
 
         self._wave_log_chk = QCheckBox(_("Juxie.WaveLog"))
         self._wave_log_chk.setChecked(True)
         self._wave_log_chk.toggled.connect(self._on_wave_log_changed)
-        g.addWidget(self._wave_log_chk, 2, 0, 1, 2)
+        g.addWidget(self._wave_log_chk, 3, 0, 1, 2)
         self._wave_log_path_label = QLabel("")
         style.set_text_color(self._wave_log_path_label, style.FG_DIM)
-        g.addWidget(self._wave_log_path_label, 2, 2, 1, 3)
+        g.addWidget(self._wave_log_path_label, 3, 2, 1, 3)
         self._wave_open_btn = QPushButton(_("Juxie.WaveOpenCsv"))
         self._wave_open_btn.clicked.connect(self._on_wave_open_csv)
-        g.addWidget(self._wave_open_btn, 2, 5)
+        g.addWidget(self._wave_open_btn, 3, 5)
         self._wave_cur_label = QLabel("")
         style.set_text_color(self._wave_cur_label, style.LOAD_LOW, 'font-weight: 600;')
         self._wave_cur_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        g.addWidget(self._wave_cur_label, 2, 6, 1, 3)
+        g.addWidget(self._wave_cur_label, 3, 6, 1, 3)
 
         self._wave_info = QLabel("")
         style.set_text_color(self._wave_info, style.FG_DIM)
-        g.addWidget(self._wave_info, 3, 0, 1, 9)
+        g.addWidget(self._wave_info, 4, 0, 1, 9)
         outer.addLayout(g)
         return box
 
@@ -1023,10 +1029,6 @@ class JuxieMotorPanel(QWidget):
         self._req_spin.setValue(int(self._cfg.get("req_interval")))
         self._req_spin.blockSignals(False)
 
-        self._mit_cont_chk.blockSignals(True)
-        self._mit_cont_chk.setChecked(bool(self._cfg.get("mit_continuous")))
-        self._mit_cont_chk.blockSignals(False)
-
         self._mit_interval_spin.blockSignals(True)
         self._mit_interval_spin.setValue(int(self._cfg.get("mit_interval")))
         self._mit_interval_spin.blockSignals(False)
@@ -1035,17 +1037,9 @@ class JuxieMotorPanel(QWidget):
         self._slew_spin.setValue(self._cfg.get("slew_dps") or DEFAULT_SLEW_DPS)
         self._slew_spin.blockSignals(False)
 
-        self._auto_clear_chk.blockSignals(True)
-        self._auto_clear_chk.setChecked(bool(self._cfg.get("auto_clear")))
-        self._auto_clear_chk.blockSignals(False)
-
         self._clear_interval_spin.blockSignals(True)
         self._clear_interval_spin.setValue(int(self._cfg.get("clear_interval")))
         self._clear_interval_spin.blockSignals(False)
-
-        self._wave_amp_spin.blockSignals(True)
-        self._wave_amp_spin.setValue(float(self._cfg.get("wave_amp")))
-        self._wave_amp_spin.blockSignals(False)
 
         self._wave_period_spin.blockSignals(True)
         self._wave_period_spin.setValue(float(self._cfg.get("wave_period")))
@@ -1084,10 +1078,6 @@ class JuxieMotorPanel(QWidget):
         self._mirror_id_spin.setValue(int(self._cfg.get("mirror_id")))
         self._mirror_id_spin.blockSignals(False)
 
-        self._target_max_spin.blockSignals(True)
-        self._target_max_spin.setValue(float(self._cfg.get("target_max")))
-        self._target_max_spin.blockSignals(False)
-
         self._pos_max_spin.blockSignals(True)
         self._pos_max_spin.setValue(float(self._cfg.get("pos_max")))
         self._pos_max_spin.blockSignals(False)
@@ -1106,6 +1096,7 @@ class JuxieMotorPanel(QWidget):
         self._torque_max_spin.setValue(tmax)
         self._torque_max_spin.blockSignals(False)
 
+        self._restore_target_limits()
         self._update_id_label()
         self._update_ranges()
 
@@ -1145,7 +1136,6 @@ class JuxieMotorPanel(QWidget):
         self._tq_zero_combo.blockSignals(False)
 
         self._update_pos_label()
-        self._update_wave_info()
         self._update_wave_log_info()
 
     # ── 事件处理 ──
@@ -1156,6 +1146,7 @@ class JuxieMotorPanel(QWidget):
 
     def _on_mirror_changed(self, checked):
         self._cfg.set("mirror", bool(checked))
+        self._restore_target_limits()
         self._update_ranges()
         self._on_motor_ids_changed()
 
@@ -1170,10 +1161,46 @@ class JuxieMotorPanel(QWidget):
         self._clear_feedback_display()
         self._update_mit_timer()
 
-    def _on_target_max_changed(self, val):
-        self._cfg.set("target_max", float(val))
+    @staticmethod
+    def _set_angle_range(low_spin, high_spin, minimum, maximum, low, high):
+        """恢复两个端点，并保留至少 0.1° 的可用行程。"""
+        with QSignalBlocker(low_spin), QSignalBlocker(high_spin):
+            low_spin.setRange(minimum, round(maximum - 0.1, 1))
+            low_spin.setValue(low)
+            high_spin.setRange(round(low_spin.value() + 0.1, 1), maximum)
+            high_spin.setValue(high)
+            low_spin.setMaximum(round(high_spin.value() - 0.1, 1))
+
+    def _angle_setting(self, key: str, fallback: float) -> float:
+        value = self._cfg.get(key)
+        if isinstance(value, (int, float)) and math.isfinite(value):
+            return float(value)
+        return _ConfigStore.DEFAULTS.get(key, fallback)
+
+    def _target_limit_keys(self) -> tuple[str, str]:
+        if self._mirror_chk.isChecked():
+            return "target_min", "target_max"
+        return "single_target_min", "single_target_max"
+
+    def _restore_target_limits(self):
+        limit = self._pos_max_spin.value()
+        low_key, high_key = self._target_limit_keys()
+        self._set_angle_range(
+            self._target_min_spin, self._target_max_spin, -limit, limit,
+            self._angle_setting(low_key, -limit), self._angle_setting(high_key, limit))
+
+    def _on_target_limits_changed(self):
+        low, high = self._target_limits()
+        self._target_min_spin.setMaximum(round(high - 0.1, 1))
+        self._target_max_spin.setMinimum(round(low + 0.1, 1))
+        low_key, high_key = self._target_limit_keys()
+        self._cfg.set(low_key, low)
+        self._cfg.set(high_key, high)
         self._update_ranges()
         self._update_id_label()
+
+    def _target_limits(self) -> tuple[float, float]:
+        return self._target_min_spin.value(), self._target_max_spin.value()
 
     def _motor_ids(self) -> list:
         """参与控制的电机 ID：[主] 或 [主, 镜像]。"""
@@ -1187,11 +1214,7 @@ class JuxieMotorPanel(QWidget):
         return [self._dev_id_spin.value(), self._mirror_id_spin.value()]
 
     def _target_primary(self) -> float:
-        """主电机目标角度；镜像模式下属对称机构，限制在 0~上限。"""
-        deg = self._pos_slider.value() / 10.0
-        if self._mirror_chk.isChecked():
-            return max(0.0, min(self._target_max_spin.value(), deg))
-        return deg
+        return self._pos_slider.value() / 10.0
 
     def _update_id_label(self):
         dev_id = self._dev_id_spin.value()
@@ -1202,18 +1225,14 @@ class JuxieMotorPanel(QWidget):
 
     def _update_fb_headers(self):
         ids = self._motor_ids()
-        max_deg = self._target_max_spin.value()
+        low, high = self._target_limits()
         for m in (0, 1):
             head = self._fb_head[m]
             if m < len(ids):
                 tag = _("Juxie.Primary") if m == 0 else _("Juxie.MirrorTag")
                 rx = P.build_feedback_canid(ids[m])
-                if self._mirror_chk.isChecked():
-                    # 主电机 0~上限；镜像电机方向相反，即 -上限~0
-                    rng = (f"0~{max_deg:.0f}°" if m == 0
-                           else f"-{max_deg:.0f}~0°")
-                else:
-                    rng = f"±{self._pos_max_spin.value():.0f}°"
+                left, right = (low, high) if m == 0 else (-high, -low)
+                rng = f"{left:g}~{right:g}°"
                 head.setText(f"{tag}  ID={ids[m]}  (RX=0x{rx:03X})  {rng}")
                 style.set_text_color(head, style.FG_TEXT, 'font-weight: 700;')
             else:
@@ -1233,6 +1252,8 @@ class JuxieMotorPanel(QWidget):
         self._cfg.set("pos_max", self._pos_max_spin.value())
         self._cfg.set("vel_max", self._vel_max_spin.value())
         self._cfg.set("torque_max", self._torque_max_spin.value())
+        if self.sender() is self._pos_max_spin:
+            self._restore_target_limits()
         self._update_ranges()
         self._update_id_label()
         if self.sender() is self._pos_max_spin:
@@ -1260,17 +1281,17 @@ class JuxieMotorPanel(QWidget):
         self._kd_spin.setRange(0.0, P.KD_MAX)
 
     def _update_ranges(self):
-        pos_max = self._pos_max_spin.value()
+        low, high = self._target_limits()
         vel_max = self._vel_max_spin.value()
         torque_max = self._torque_max_spin.value()
 
-        self._pos_slider.blockSignals(True)
-        if self._mirror_chk.isChecked():
-            # 镜像模式：主电机 0 ~ 角度上限，镜像电机取负（对称为 -上限 ~ 0）
-            self._pos_slider.setRange(0, int(self._target_max_spin.value() * 10))
-        else:
-            self._pos_slider.setRange(int(-pos_max * 10), int(pos_max * 10))
-        self._pos_slider.blockSignals(False)
+        with QSignalBlocker(self._pos_slider):
+            self._pos_slider.setRange(round(low * 10), round(high * 10))
+
+        self._set_angle_range(
+            self._wave_min_spin, self._wave_amp_spin, low, high,
+            self._angle_setting("wave_min", 0.0), self._angle_setting("wave_amp", 30.0))
+        self._update_wave_info()
 
         self._vel_spin.blockSignals(True)
         self._vel_spin.setRange(-vel_max, vel_max)
@@ -1337,9 +1358,8 @@ class JuxieMotorPanel(QWidget):
 
     # ── MIT 位置读取与斜坡发送 ──
     def _on_mit_cont_changed(self, checked: bool):
-        self._cfg.set("mit_continuous", bool(checked))
         if checked:
-            self._stop_wave(send_zero=False)    # 与周期往复互斥
+            self._stop_wave(return_to_lower=False)    # 与周期往复互斥
         self._stop_mit()
         self._update_mit_timer()
 
@@ -1401,8 +1421,8 @@ class JuxieMotorPanel(QWidget):
             self._stop_mit()
             return
         target = self._target_primary() if self._mit_target is None else self._mit_target
-        pos_max = self._pos_max_spin.value()
-        targets = self._mirrored_positions(max(-pos_max, min(pos_max, target)))
+        low, high = self._target_limits()
+        targets = self._mirrored_positions(max(low, min(high, target)))
         step = self._slew_spin.value() * self._mit_timer.interval() / 1000.0
         self._mit_positions = tuple(
             goal if abs(goal - pos) <= step else pos + math.copysign(step, goal - pos)
@@ -1423,8 +1443,16 @@ class JuxieMotorPanel(QWidget):
                 mirror=(m == 1), update_label=(m == 0), neutral=neutral))
 
     # ── 周期往复（参考 E1_Hand_G474 host: _wave_pos）──
+    def _on_wave_limits_changed(self):
+        low = self._wave_min_spin.value()
+        high = self._wave_amp_spin.value()
+        self._wave_min_spin.setMaximum(round(high - 0.1, 1))
+        self._wave_amp_spin.setMinimum(round(low + 0.1, 1))
+        self._cfg.set("wave_min", low)
+        self._cfg.set("wave_amp", high)
+        self._update_wave_info()
+
     def _on_wave_param_changed(self):
-        self._cfg.set("wave_amp", self._wave_amp_spin.value())
         self._cfg.set("wave_period", self._wave_period_spin.value())
         self._cfg.set("wave_hold_hi", self._wave_hold_hi_spin.value())
         self._cfg.set("wave_hold_lo", self._wave_hold_lo_spin.value())
@@ -1435,36 +1463,45 @@ class JuxieMotorPanel(QWidget):
         self._wave_timer.setInterval(int(value))
 
     def _update_wave_info(self):
-        if self._wave_on:
-            return
-        amp = self._wave_amp_spin.value()
+        start = self._wave_min_spin.value()
+        end = self._wave_upper_deg()
         period = self._wave_period_spin.value()
         hi = self._wave_hold_hi_spin.value()
         lo = self._wave_hold_lo_spin.value()
-        self._wave_info.setText(_("Juxie.WaveIdle").format(
-            amp=amp, period=period, hi=hi, lo=lo,
+        key = "Juxie.WaveIdle"
+        if self._wave_on:
+            key = "Juxie.WaveRandRunning" if self._wave_rand else "Juxie.WaveRunning"
+        self._wave_info.setText(_(key).format(
+            start=start, end=end, period=period, hi=hi, lo=lo,
             total=period + hi + lo))
+        self._wave_cur_label.setText(
+            _("Juxie.WaveCurAmp").format(amp=end) if self._wave_rand else "")
+
+    def _wave_upper_deg(self) -> float:
+        high = self._wave_amp_spin.value()
+        if self._wave_rand:
+            low = self._wave_min_spin.value()
+            return low + (high - low) * self._wave_fraction
+        return high
 
     def _wave_pos(self, t: float) -> float:
-        """往复位置：0→A（正弦）→ 保持 A → A→0（正弦）→ 保持 0，循环。
-
-        运动周期 T_move 内完成往返；上限端保持 T_hold_hi，0°端保持 T_hold_lo，
-        两端可分别设置；正弦段两端速度≈0。
-        """
-        a = self._wave_amp_cur
+        """在上下限间作余弦插值，并在两端分别保持。"""
+        low = self._wave_min_spin.value()
+        high = self._wave_upper_deg()
+        span = high - low
         t_move = max(1e-6, self._wave_period_spin.value())
         h_hi = self._wave_hold_hi_spin.value()
         h_lo = self._wave_hold_lo_spin.value()
         half = t_move * 0.5
         cycle = t_move + h_hi + h_lo
         tt = t % cycle
-        if tt < half:                       # 0° → 上限角
-            return a * 0.5 * (1.0 - math.cos(math.pi * tt / half))
-        if tt < half + h_hi:                # 在上限角保持
-            return a
-        if tt < t_move + h_hi:              # 上限角 → 0°
-            return a * 0.5 * (1.0 + math.cos(math.pi * (tt - half - h_hi) / half))
-        return 0.0                          # 在 0° 保持 h_lo
+        if tt < half:
+            return low + span * 0.5 * (1.0 - math.cos(math.pi * tt / half))
+        if tt < half + h_hi:
+            return high
+        if tt < t_move + h_hi:
+            return low + span * 0.5 * (1.0 + math.cos(math.pi * (tt - half - h_hi) / half))
+        return low
 
     def _on_wave_toggle(self):
         if self._wave_on and not self._wave_rand:
@@ -1478,27 +1515,16 @@ class JuxieMotorPanel(QWidget):
         else:
             self._start_wave(randomize=True)
 
-    def _wave_max_deg(self) -> float:
-        """当前行程上限：镜像模式为「角度上限」，单机模式为 Pos_Max。"""
-        return (self._target_max_spin.value() if self._mirror_chk.isChecked()
-                else self._pos_max_spin.value())
-
-    def _wave_cycle_len(self) -> float:
-        return (max(1e-6, self._wave_period_spin.value())
-                + self._wave_hold_hi_spin.value()
-                + self._wave_hold_lo_spin.value())
-
     def _wave_update_cycle(self, t: float):
-        """每 tick 更新本周期幅值：固定模式跟随上限角，随机模式每周期重取。"""
         if not self._wave_rand:
-            self._wave_amp_cur = self._wave_amp_spin.value()
             return
-        idx = int(t / self._wave_cycle_len())
+        cycle = (self._wave_period_spin.value() + self._wave_hold_hi_spin.value()
+                 + self._wave_hold_lo_spin.value())
+        idx = int(t / cycle)
         if idx != self._wave_cur_idx:
             self._wave_cur_idx = idx
-            mx = max(1e-6, self._wave_max_deg())
-            self._wave_amp_cur = random.uniform(WAVE_RAND_MIN_FRAC * mx, mx)
-            self._update_wave_info_live()
+            self._wave_fraction = random.uniform(WAVE_RAND_MIN_FRAC, 1.0)
+            self._update_wave_info()
 
     def _update_wave_buttons(self):
         self._wave_btn.setText(
@@ -1508,23 +1534,6 @@ class JuxieMotorPanel(QWidget):
             _("Juxie.WaveRandStop")
             if (self._wave_on and self._wave_rand) else _("Juxie.WaveRandStart"))
 
-    def _update_wave_info_live(self):
-        """运行中的状态行（含本周期实际幅值）。"""
-        if not self._wave_on:
-            self._update_wave_info()
-            return
-        hi = self._wave_hold_hi_spin.value()
-        lo = self._wave_hold_lo_spin.value()
-        period = self._wave_period_spin.value()
-        key = ("Juxie.WaveRandRunning" if self._wave_rand
-               else "Juxie.WaveRunning")
-        self._wave_info.setText(_(key).format(
-            amp=self._wave_amp_cur, period=period, hi=hi, lo=lo,
-            total=period + hi + lo))
-        self._wave_cur_label.setText(
-            _("Juxie.WaveCurAmp").format(amp=self._wave_amp_cur)
-            if self._wave_rand else "")
-
     def _start_wave(self, randomize: bool = False):
         if not self._ctx.is_connected():
             self._ctx.status_message(_("Juxie.Err.NotConnected"))
@@ -1533,42 +1542,36 @@ class JuxieMotorPanel(QWidget):
             self._ctx.status_message(_("Juxie.Err.NeedFd"))
             return
         if self._wave_on:
-            self._stop_wave(send_zero=False)
-        amp = self._wave_amp_spin.value()
-        max_deg = self._wave_max_deg()
-        if amp > max_deg:                   # 上限角不超过当前行程
-            amp = max_deg
-            self._wave_amp_spin.setValue(amp)   # 触发保存与信息刷新
+            self._stop_wave(return_to_lower=False)
         # 与连续 MIT 互斥
         self._mit_cont_chk.setChecked(False)
         self._stop_mit()
         self._wave_rand = bool(randomize)
         self._wave_cur_idx = -1
-        self._wave_amp_cur = amp
+        self._wave_fraction = 1.0
         self._wave_on = True
         self._wave_t0 = time.monotonic()
         self._open_wave_log()
         self._wave_timer.setInterval(int(self._wave_iv_spin.value()))
         self._wave_timer.start()
         self._update_wave_buttons()
-        self._update_wave_info_live()
+        self._update_wave_info()
 
-    def _stop_wave(self, send_zero: bool = True):
+    def _stop_wave(self, return_to_lower: bool = True):
         was_on = self._wave_on
         self._wave_on = False
         self._wave_rand = False
         self._wave_cur_idx = -1
         self._wave_timer.stop()
-        self._wave_cur_label.setText("")
         self._update_wave_buttons()
         self._update_wave_info()
-        if send_zero and was_on and self._ctx.is_connected() and self._ctx.is_fd_mode():
-            self._mit_positions = self._mirrored_positions(0.0)
+        if return_to_lower and was_on and self._ctx.is_connected() and self._ctx.is_fd_mode():
+            self._mit_positions = self._mirrored_positions(self._wave_min_spin.value())
             self._send_mit_positions(self._mit_positions)
 
     def _on_wave_tick(self):
         if not self._ctx.is_connected() or not self._ctx.is_fd_mode():
-            self._stop_wave(send_zero=False)
+            self._stop_wave(return_to_lower=False)
             return
         t = time.monotonic() - self._wave_t0
         self._wave_update_cycle(t)
@@ -1635,7 +1638,7 @@ class JuxieMotorPanel(QWidget):
             self._write_wave_row(idx + 1, t)
 
     def _write_wave_row(self, cycle_no: int, t: float):
-        cmd = self._wave_amp_cur          # 本周期实际幅值（随机模式即随机上限角）
+        cmd = self._wave_upper_deg()
         kp = self._kp_spin.value()
         kd = self._kd_spin.value()
         fb0, fb1 = self._fb[0], self._fb[1]
@@ -1734,7 +1737,7 @@ class JuxieMotorPanel(QWidget):
             self._mit_target = target
             return
         if self._wave_on:
-            self._stop_wave(send_zero=False)
+            self._stop_wave(return_to_lower=False)
         self._start_mit(target)
 
     def _on_send_mit(self):
@@ -1800,8 +1803,7 @@ class JuxieMotorPanel(QWidget):
         self._send_clear_frame()
 
     # ── 周期清错 ──
-    def _on_auto_clear_changed(self, checked: bool):
-        self._cfg.set("auto_clear", bool(checked))
+    def _on_auto_clear_changed(self):
         self._update_clear_timer()
 
     def _on_clear_interval_changed(self, value: int):
@@ -1986,6 +1988,9 @@ class JuxieMotorPanel(QWidget):
         self._update_clear_timer()
 
     def on_disconnect(self):
+        with QSignalBlocker(self._mit_cont_chk), QSignalBlocker(self._auto_clear_chk):
+            self._mit_cont_chk.setChecked(False)
+            self._auto_clear_chk.setChecked(False)
         self._req_timer.stop()
         self._stop_mit()
         self._sdo_timer.stop()
@@ -1993,7 +1998,7 @@ class JuxieMotorPanel(QWidget):
         self._sdo_expect_mode = 0
         self._sdo_retry_args = None
         self._sdo_queue = []
-        self._stop_wave(send_zero=False)
+        self._stop_wave(return_to_lower=False)
         self._stop_clear()
         self._clear_feedback_display()
         for up in self._fb_update:
@@ -2039,6 +2044,7 @@ class JuxieMotorPanel(QWidget):
         self._dev_id_label.setText(_("Juxie.DevID"))
         self._mirror_chk.setText(_("Juxie.Mirror"))
         self._mirror_id_label.setText(_("Juxie.MirrorID"))
+        self._target_min_label.setText(_("Juxie.TargetMin"))
         self._target_max_label.setText(_("Juxie.TargetMax"))
         self._enable_chk.setText(_("Juxie.Enable"))
         self._brake_chk.setText(_("Juxie.Brake"))
@@ -2053,13 +2059,13 @@ class JuxieMotorPanel(QWidget):
         self._slew_spin.setToolTip(_("Juxie.SlewTip"))
         self._auto_clear_chk.setText(_("Juxie.AutoClear"))
         self._auto_clear_label.setText(_("Juxie.ClearInterval"))
+        self._wave_min_label.setText(_("Juxie.WaveMin"))
         self._wave_amp_label.setText(_("Juxie.WaveAmp"))
         self._wave_period_label.setText(_("Juxie.WavePeriod"))
         self._wave_hold_hi_label.setText(_("Juxie.WaveHoldHi"))
         self._wave_hold_lo_label.setText(_("Juxie.WaveHoldLo"))
         self._wave_iv_label.setText(_("Juxie.WaveInterval"))
         self._update_wave_buttons()
-        self._update_wave_info_live()
         self._wave_log_chk.setText(_("Juxie.WaveLog"))
         self._wave_open_btn.setText(_("Juxie.WaveOpenCsv"))
         self._sdo_cur_label.setText(_("Juxie.SdoCurrent"))

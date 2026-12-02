@@ -68,6 +68,7 @@ a = Analysis(
         'plugins.liangzhi_position.plugin',
         'plugins.liangzhi_position.widget',
         'plugins.liangzhi_position.recorder',
+        'plugins.liangzhi_position.qj886',
         # torque_sensor 插件
         'plugins.torque_sensor',
         'plugins.torque_sensor.plugin',
@@ -139,7 +140,6 @@ a = Analysis(
         'PySide6.QtScxml',
         'PySide6.QtSensors',
         'PySide6.QtSerialBus',
-        'PySide6.QtSerialPort',
         'PySide6.QtSpatialAudio',
         'PySide6.QtSql',
         'PySide6.QtStateMachine',

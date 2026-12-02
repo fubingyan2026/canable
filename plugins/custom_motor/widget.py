@@ -260,7 +260,7 @@ class MotorPanel(QWidget):
         self._cyclic_buttons[group] = self._button('start', lambda: self._send_motion(group, True))
         row.addWidget(self._cyclic_buttons[group])
         row.addWidget(self._label('interval'))
-        interval = spin(10, 1000, 50, ' ms')
+        interval = spin(1, 1000, 50, ' ms')
         row.addWidget(interval)
         row.addStretch()
         layout.addLayout(row)
@@ -792,7 +792,8 @@ class MotorPanel(QWidget):
                 reason = 'stopped_feedback' if node in self.feedback_confirmed else 'no_first_feedback'
                 self._stop_for_feedback(node, reason)
                 return
-        self.ctx.send_latest_frame(self.repeat, max_queue_age=0.1)
+        self.ctx.send_latest_frame(self.repeat, max_queue_age=0.1,
+                                   interval_ms=self.send_timer.interval())
 
     def _awaiting_alarm_code(self, node):
         check = self.alarm_checks.get(node)

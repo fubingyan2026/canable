@@ -107,6 +107,7 @@ _I18N_KEYS = {
     "Boot.FDRequired":       ("所选帧长需 CAN FD 模式，请在主界面勾选 CAN FD",
                               "Selected frame size requires CAN FD mode. Enable CAN FD on the main panel."),
     "Boot.Cancelling":       ("取消中…", "Cancelling…"),
+    "Boot.ConnectionLost":   ("连接断开，升级已取消", "Disconnected. Upgrade cancelled."),
     "Boot.ClearLog":         ("清空日志", "Clear Log"),
 }
 
@@ -527,9 +528,13 @@ class BootUpgradePanel(QWidget):
     #  插件回调
     # ------------------------------------------------------------------ #
     def on_connect(self):
+        if self._task is not None and self._task.cancel_requested:
+            self._on_finished(False, self._tr("Boot.ConnectionLost"))
         self._refresh_state(self._current_state)
 
     def on_disconnect(self):
+        if self._task is not None:
+            self._task.cancel()
         self._clear_info()
 
     def on_frames(self, frames):

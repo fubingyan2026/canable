@@ -8,7 +8,7 @@ import logging
 import time
 from typing import Optional
 
-from PySide6.QtCore import Qt, QTimer, QThread, Slot, QMutexLocker, QSignalBlocker, QSize
+from PySide6.QtCore import Qt, QTimer, QThread, Slot, QSignalBlocker, QSize
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut, QIcon
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QMenu, QApplication,
                                 QLabel, QComboBox, QPushButton, QSplitter, QFrame,
@@ -83,6 +83,7 @@ class MainWindow(QMainWindow):
         # 状态
         self._connected = False
         self._disconnecting = False  # 异步断开进行中，阻止重连
+        self._close_pending = False
         self._worker: Optional[CANWorker] = None
         self._worker_thread: Optional[QThread] = None
         self._frame_count = 0
@@ -719,17 +720,10 @@ class MainWindow(QMainWindow):
             self._connect()
 
     def _connect(self):
-        if self._worker is not None:
-            return
-        if self._disconnecting:
+        if self._worker_thread is not None:
+            self.connect_btn.setChecked(False)
             self.statusBar().showMessage(_("Status.Disconnecting"), 2000)
             return
-        # 清理上次残留的线程引用
-        if self._worker_thread is not None:
-            if self._worker_thread.isRunning():
-                self._worker_thread.quit()
-                self._worker_thread.wait(500)
-            self._worker_thread = None
         # 注意：worker 不能有 parent，否则 moveToThread 会被拒绝
         item = self.device_list.currentItem()
         self._active_device = item.data(Qt.UserRole) if item is not None else None
@@ -762,16 +756,18 @@ class MainWindow(QMainWindow):
         # run() 返回后必须 quit() 让 QThread::exec() 退出，否则 finished 永远不会发出
         self._worker_thread.started.connect(self._worker_thread.quit)
         # 线程结束时清理
+        self._worker_thread.finished.connect(self._worker.deleteLater)
         self._worker_thread.finished.connect(self._on_worker_thread_finished)
         self._update_connect_ui(True, _("Status.Connecting"))
         self._worker_thread.start()
 
     def _disconnect(self):
-        if self._worker is None:
+        if self._worker is None or self._disconnecting:
             return
         logger.info("断开请求: frame_count=%d", self._frame_count)
         self._disconnecting = True
         worker = self._worker
+        worker.request_stop()
         # 断开所有信号，防止后台清理时的回调干扰 UI
         try:
             worker.state_changed.disconnect()
@@ -782,23 +778,24 @@ class MainWindow(QMainWindow):
             worker.noack_warning.disconnect()
         except Exception:
             pass
-        self._worker = None
-        # 通知 worker 线程退出（run() 循环在下一次 receive() 返回后退出，最多 10ms）
-        with QMutexLocker(worker._mutex):
-            worker._running = False
-            worker._connected = False
-        # 立即更新 UI，不等待线程退出
-        self._update_connect_ui(False, _("Status.Disconnected"))
-        # 暂停所有周期发送（保留 enabled，重连后可恢复）
-        self.send_panel.pause_all_timers()
+        self._apply_connection_state(False, _("Status.Disconnected"))
 
     @Slot()
     def _on_worker_thread_finished(self):
         """后台清理完成回调：释放 worker/thread 引用，允许重连。"""
+        thread = self._worker_thread
+        if thread is not None and not thread.wait(0):
+            # finished 发出时线程可能还在处理 deleteLater 和线程局部对象。
+            QTimer.singleShot(0, self._on_worker_thread_finished)
+            return
         self._disconnecting = False
-        if self._worker_thread is not None:
-            self._worker_thread.deleteLater()
-            self._worker_thread = None
+        self._worker = None
+        self._worker_thread = None
+        if thread is not None:
+            thread.deleteLater()
+        if self._close_pending:
+            self._close_pending = False
+            self.close()
 
     def _update_connect_ui(self, connected: bool, msg: str):
         self._connected = connected
@@ -828,24 +825,29 @@ class MainWindow(QMainWindow):
         self._update_data_sample_state()
         self.bitrate_label.setText(f"{self.bitrate_combo.currentData():,} {_('Left.BPS')}" if connected else f"— {_('Left.BPS')}")
         # 同步连接状态到发送面板：未连接时禁止启动周期发送。
-        # 放在 _update_connect_ui 而非 _on_state_changed，确保主动 _disconnect()
-        # （已断开 state_changed 信号，_on_state_changed 不会被触发）也能正确同步。
+        # 主动断开和后台断开都需要同步发送面板。
         self.send_panel.set_connected(connected)
 
     @Slot(bool, str)
     def _on_state_changed(self, connected: bool, msg: str):
+        if not self._disconnecting:
+            self._apply_connection_state(connected, msg)
+
+    def _apply_connection_state(self, connected: bool, msg: str):
         logger.info("状态变更: connected=%s msg=%s", connected, msg)
-        if connected:
-            self._update_connect_ui(True, msg)
-            # 不自动恢复周期发送：重连后需用户手动启动，避免意外发送
-        else:
-            self._update_connect_ui(False, msg)
+        self._update_connect_ui(connected, msg)
+        if not connected:
+            self._noack_timer.stop()
+            self._noack_warning = False
+            self.send_panel.pause_all_timers()
         # 通知所有 active 插件连接状态变化
         if hasattr(self, "plugins"):
             self.plugins.dispatch_state(connected, msg)
 
     @Slot(str)
     def _on_error(self, err: str):
+        if self._disconnecting:
+            return
         self.status_label.setText(err)
         self.status_label.setProperty("connected", False)
         self.status_label.style().unpolish(self.status_label)
@@ -854,6 +856,8 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_noack_warning(self, msg: str):
+        if self._disconnecting:
+            return
         self._noack_warning = True
         self.status_label.setText(f"⚠ {_('Status.NoAck')}")
         self.status_label.setProperty("connected", False)
@@ -866,7 +870,7 @@ class MainWindow(QMainWindow):
         self._update_connect_ui(self._connected, self._connected_msg)
 
     def _on_batch_frames(self):
-        if self._worker is None:
+        if self._worker is None or self._disconnecting:
             return
         # throttle: 每批最多取 1000 帧（worker 内部只物化尾部，避免构造大列表）
         MAX_BATCH = 1000
@@ -1198,10 +1202,16 @@ class MainWindow(QMainWindow):
             self.plugins.refresh_language()
 
     def closeEvent(self, e):
-        logger.info("窗口关闭: frame_count=%d connected=%s", self._frame_count, self._connected)
         if not hasattr(self, 'bitrate_combo'):
             e.accept()
             return
+        if self._worker_thread is not None:
+            self._close_pending = True
+            self._disconnect()
+            self.statusBar().showMessage(_("Status.Disconnecting"))
+            e.ignore()
+            return
+        logger.info("窗口关闭: frame_count=%d connected=%s", self._frame_count, self._connected)
         self._set("bitrate", self.bitrate_combo.currentData())
         self._set("fd_mode", self.fd_chk.isChecked())
         self._set("data_bitrate", self.data_bitrate_combo.currentData())
@@ -1231,7 +1241,7 @@ class MainWindow(QMainWindow):
             self.send_panel.to_csv(self.send_panel.csv_path())
         except Exception:
             pass
-        # 先关闭所有插件（让它们有机会发送 CANCEL 等清理帧，并保存 active_list）
+        # 关闭插件并保存 active_list。
         if hasattr(self, "plugins"):
             # Block signals during plugin shutdown: removing active plugin tab
             # triggers automatic tab switch to Trace, which would overwrite
@@ -1243,6 +1253,4 @@ class MainWindow(QMainWindow):
                 self._center_tabs.blockSignals(False)
             # 插件 shutdown 中可能写入新配置（如 active_list），需再次落盘
             self._flush_settings()
-        if self._connected:
-            self._disconnect()
         e.accept()

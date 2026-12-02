@@ -4,7 +4,9 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
+from usb.core import USBError
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 try:
@@ -12,7 +14,7 @@ try:
     from PySide6.QtGui import QColor, QPalette
     from PySide6.QtWidgets import (QApplication, QLabel, QProgressBar,
                                   QPushButton, QScrollArea, QWidget)
-    from PySide6.QtTest import QSignalSpy
+    from PySide6.QtTest import QSignalSpy, QTest
 except ImportError:
     QApplication = None
 
@@ -295,6 +297,57 @@ class ThemeTests(unittest.TestCase):
         self.assertEqual(saved["theme"], "dark")
         self.assertEqual(saved["plugin.active_list"], ["battery_monitor"])
         self.assertFalse(self.window.plugins._save_timer.isActive())
+
+    def test_close_during_connect_waits_for_the_worker(self):
+        entered = Event()
+        release = Event()
+        with patch("cangui.worker.ZDTCanable") as driver:
+            bus = driver.return_value
+            bus.get_version.return_value = None
+            bus.read_error_register.return_value = None
+
+            def open_device():
+                entered.set()
+                release.wait(3)
+
+            bus.open.side_effect = open_device
+            self.window._connect()
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertFalse(self.window.close())
+                self.assertTrue(self.window.isVisible())
+                self.assertIsNotNone(self.window._worker_thread)
+            finally:
+                release.set()
+                self._wait_for_worker_exit()
+            self.assertIsNone(self.window._worker)
+            self.assertFalse(self.window.isVisible())
+            bus.start.assert_not_called()
+            bus.receive.assert_not_called()
+            bus.close.assert_called_once()
+
+    def test_usb_loss_clears_worker_and_allows_reconnect(self):
+        with patch("cangui.worker.ZDTCanable") as driver:
+            bus = driver.return_value
+            bus.get_version.return_value = None
+            bus.get_bit_timing.return_value = None
+            bus.read_error_register.return_value = None
+            bus.receive.side_effect = USBError("device disconnected", error_code=-4)
+            for attempt in (1, 2):
+                self.window._connect()
+                self._wait_for_worker_exit()
+                self.assertIsNone(self.window._worker)
+                self.assertFalse(self.window._connected)
+                self.assertEqual(self.window.status_label.text(), _("Error.USBDeviceLost"))
+                self.assertEqual(bus.close.call_count, attempt)
+                self.assertEqual(driver.call_count, attempt)
+
+    def _wait_for_worker_exit(self):
+        for _ in range(300):
+            if self.window._worker_thread is None:
+                return
+            QTest.qWait(10)
+        self.fail("CAN worker did not finish")
 
     def test_invalid_saved_theme_falls_back_to_light(self):
         self.window._apply_theme("outdated-theme", persist=False)

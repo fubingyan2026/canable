@@ -76,7 +76,7 @@ class MemoryBus:
     def __init__(self):
         self.frames = []
 
-    def send(self, frame):
+    def send(self, frame, *, timeout=1000):
         self.frames.append(frame)
 
 
@@ -121,8 +121,8 @@ class PanelTests(unittest.TestCase):
     def send_frame(self, frame):
         self.worker.send(frame)
 
-    def send_latest_frame(self, frame, max_queue_age):
-        self.worker.send_latest(frame, max_queue_age)
+    def send_latest_frame(self, frame, max_queue_age, *, interval_ms=None):
+        self.worker.send_latest(frame, max_queue_age, interval_ms=interval_ms)
 
     def cancel_latest_frame(self, frame):
         self.worker.cancel_latest(frame)
@@ -233,6 +233,25 @@ class PanelTests(unittest.TestCase):
         self.assertEqual((panel.single_editor.fields['speed'][0].value(), panel.config_fields[1][0].value()), (0, 0))
         self.assertEqual((panel.fans_enabled.isChecked(), panel.fan_outputs[0].value(), panel.pn_value.text()),
                          (False, 255, ''))
+
+    def test_one_ms_period_is_restored_and_used_for_single_and_group(self):
+        self.fd = True
+        self.panel.single_interval.setValue(1)
+        self.panel.group_interval.setValue(1)
+        panel = self.reopen_panel()
+        self.assertEqual((panel.single_interval.value(), panel.group_interval.value()), (1, 1))
+        self.assertFalse(panel.send_timer.isActive())
+        self.worker._process_send_queue()
+        self.assertEqual(self.bus.frames, [])
+        panel.enable_states.update({1: 'enabled', 2: 'enabled'})
+        for group in (False, True):
+            with self.subTest(group=group), patch.object(panel, '_confirm', return_value=True):
+                panel._send_motion(group, True)
+                self.assertTrue(panel.send_timer.isActive())
+                self.assertEqual(panel.send_timer.interval(), 1)
+                self.worker._process_send_queue()
+                self.assertEqual(self.bus.frames[-1].extended, group)
+                panel._end_repeat()
 
     def test_motion_needs_ack_and_stop_cancels_unsent_repeats(self):
         self.panel._send_motion(False, False)

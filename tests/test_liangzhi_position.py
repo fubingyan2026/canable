@@ -7,10 +7,12 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QByteArray
+from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QApplication, QPushButton
 
 from canable_sdk import CANFrame
@@ -70,6 +72,58 @@ class PositionTests(unittest.TestCase):
         self.assertEqual(frames[5].data, struct.pack("<fI", 3.5 * 35 / 60, 0))
         self.assertEqual(frames[6].data, struct.pack("<fhh", 1.25 * factor, round(-500 * 35 / 60), 125))
         self.assertTrue(frames[6].fd and frames[6].brs)
+
+    def test_drive_limits_send_positive_values_to_each_axis_in_selected_format(self):
+        first, second = self.panel.axes.values()
+        self.assertEqual(first.current_limit.specialValueText(), tr("LimitUnset"))
+        self.click(first, "ApplyDriveLimits")
+        first.current_limit.setValue(1.25)
+        self.click(first, "ApplyDriveLimits")
+        self.assertEqual(first._status[0], "DriveLimitsMissing")
+        first.gear_ratio.setValue(50)
+        first.drive_speed_limit.setValue(3)
+        second.drive_speed_limit.setValue(6)
+        second.gear_ratio.setValue(20)
+        self.click(second, "ApplyDriveLimits")
+        self.assertEqual(second._status[0], "DriveLimitsMissing")
+        second.current_limit.setValue(2.5)
+        self.send.assert_not_called()
+
+        self.click(first, "ApplyDriveLimits")
+        self.panel.transport.setCurrentIndex(2)
+        self.click(second, "ApplyDriveLimits")
+        classic, fd = self.sent()
+        self.assertEqual(classic.can_id, 0x02F)
+        self.assertEqual(classic.data, struct.pack("<ff", 2.5, 1.25))
+        self.assertFalse(classic.fd)
+        self.assertEqual(fd.can_id, 0x04F)
+        self.assertEqual(fd.data, struct.pack("<ff", 2, 2.5))
+        self.assertTrue(fd.fd and fd.brs)
+        self.assertEqual(second._status, ("DriveLimitsQueued", {"speed": 6.0, "current": 2.5}))
+
+    def test_drive_limit_drafts_restore_without_sending_and_require_compatible_connection(self):
+        saved = self.settings["liangzhi_position.axis_2"] = {
+            "drive_speed_limit_rpm": 4.5, "drive_current_limit_a": 0.75,
+        }
+        restored = self.plugin.build_widget(self.ctx)
+        self.addCleanup(restored.deleteLater)
+        self.addCleanup(restored.reset_feedback)
+        first, second = restored.axes.values()
+        self.assertEqual(first.current_limit.value(), 0)
+        self.assertEqual(second.drive_speed_limit.value(), 4.5)
+        self.assertEqual(second.current_limit.value(), 0.75)
+        second.current_limit.setValue(0.5)
+        self.assertEqual(self.settings["liangzhi_position.axis_2"]["drive_current_limit_a"], 0.5)
+        self.assertEqual(saved["drive_current_limit_a"], 0.75)
+        self.connected.return_value = False
+        self.click(second, "ApplyDriveLimits")
+        self.assertEqual(second._status[0], "Disconnected")
+        self.connected.return_value = True
+        self.fd_mode.return_value = False
+        restored.transport.setCurrentIndex(1)
+        self.click(second, "ApplyDriveLimits")
+        self.assertEqual(second._status[0], "NeedFd")
+        self.send.assert_not_called()
 
     def test_clear_faults_synchronizes_fresh_actual_position_before_closed_loop(self):
         axis = self.panel.axes[1]
@@ -142,7 +196,7 @@ class PositionTests(unittest.TestCase):
         factor = 35 / 360.0
         target = round(0.25 / factor + 0.125, 3)
         self.assertEqual(self.sent()[-1].data, struct.pack("<fhh", target * factor, 0, 0))
-        self.assertIn(f"{0.25 / factor:.4f} °", first.feedback.text())
+        self.assertEqual(first.readouts["PositionFeedback"].text(), f"{0.25 / factor:.4f}")
         second.slider_min.setValue(-1)
         second.slider_max.setValue(1)
         second.slider.setSliderDown(True)
@@ -280,8 +334,8 @@ class PositionTests(unittest.TestCase):
         self.click(axis, "SendTarget")
         self.assertEqual(self.sent()[-1].data, struct.pack("<fhh", 8.75, 17500, 125))
         self.panel.on_frames([CANFrame(0x029, struct.pack("<ff", 8.75, 17.5))])
-        self.assertIn("90.0000 °", axis.feedback.text())
-        self.assertIn("30.0000 RPM", axis.feedback.text())
+        self.assertEqual(axis.readouts["PositionFeedback"].text(), "90.0000")
+        self.assertEqual(axis.readouts["VelocityFeedback"].text(), "30.0000")
 
     def _start_reciprocal(self, node=1):
         axis = self.panel.axes[node]
@@ -401,18 +455,18 @@ class PositionTests(unittest.TestCase):
 
     def test_current_and_torque_feedback_stay_with_each_axis_and_reset(self):
         first, second = self.panel.axes.values()
-        self.assertIn("—", first.current_feedback.text())
+        self.assertEqual(first.readouts["CurrentActual"].text(), "—")
         self.panel.on_frames([
             CANFrame(0x034, struct.pack("<ff", 1.5, -1.25)),
             CANFrame(0x03C, struct.pack("<ff", 0.5, -0.25)),
             CANFrame(0x054, struct.pack("<ff", 2.5, 2.25), fd=True, brs=True),
             CANFrame(0x05C, struct.pack("<ff", 0.75, 0.625), fd=True),
         ])
-        self.assertIn("-1.250 A", first.current_feedback.text())
-        self.assertIn("-0.250 N·m", first.torque_feedback.text())
-        self.assertIn("2.250 A", second.current_feedback.text())
-        self.assertIn("0.625 N·m", second.torque_feedback.text())
-        original = first.current_feedback.text(), first.torque_feedback.text()
+        self.assertEqual(first.readouts["CurrentActual"].text(), "-1.250")
+        self.assertEqual(first.readouts["TorqueActual"].text(), "-0.250")
+        self.assertEqual(second.readouts["CurrentActual"].text(), "2.250")
+        self.assertEqual(second.readouts["TorqueActual"].text(), "0.625")
+        original = [value.text() for value in first.readouts.values()]
         self.panel.on_frames([
             CANFrame(0x034, struct.pack("<ff", 100, 100), is_tx=True),
             CANFrame(0x03C, struct.pack("<ff", 100, 100), rtr=True),
@@ -425,12 +479,42 @@ class PositionTests(unittest.TestCase):
         ])
         first.gear_ratio.setValue(70)
         self.panel.refresh_language()
-        self.assertEqual(original, (first.current_feedback.text(), first.torque_feedback.text()))
+        self.assertEqual(original, [value.text() for value in first.readouts.values()])
         self.send.assert_not_called()
         self.panel.reset_feedback()
         for axis in (first, second):
-            self.assertIn("—", axis.current_feedback.text())
-            self.assertIn("—", axis.torque_feedback.text())
+            self.assertEqual(axis.readouts["CurrentActual"].text(), "—")
+            self.assertEqual(axis.readouts["TorqueActual"].text(), "—")
+
+    def test_live_readouts_keep_geometry_as_values_and_status_change(self):
+        panel = self.panel
+        panel.resize(1000, 750)
+        panel.show()
+        self.addCleanup(panel.hide)
+        self.app.processEvents()
+        first, second = panel.axes.values()
+        widgets = (panel.imu_group, *panel.imu_names, *panel.imu_values, panel.imu_zero_yaw, panel.imu_status,
+                   first, second, *first.readouts.values(), *second.readouts.values(), first.gear_ratio)
+        original_geometry = [widget.geometry() for widget in widgets]
+        original_names = [label.text() for label in panel.imu_names]
+        panel.on_frames([
+            CANFrame(0x021, struct.pack("<IBBBB", 0xFFFF, 8, 0, 0, 0)),
+            CANFrame(0x029, struct.pack("<ff", -4321, 98)),
+            CANFrame(0x049, struct.pack("<ff", 35, -8)),
+        ])
+        panel._on_imu_sample(0, (9.5, -273.031, 1.3))
+        self.app.processEvents()
+        self.assertEqual(original_geometry, [widget.geometry() for widget in widgets])
+        self.assertEqual(original_names, [label.text() for label in panel.imu_names])
+        self.assertEqual(first.readouts["AxisFault"].text(), "0x0000FFFF")
+        self.assertEqual(second.readouts["PositionFeedback"].text(), "360.0000")
+        self.assertEqual(panel.imu_values[1].text(), "-273.031")
+        for value in panel.imu_values:
+            self.assertGreaterEqual(value.width(), value.fontMetrics().horizontalAdvance(value.text()))
+        panel._on_imu_status("ImuSerialError", "Serial port disconnected while reading feedback")
+        self.app.processEvents()
+        self.assertEqual(original_geometry, [widget.geometry() for widget in widgets])
+        self.assertEqual([label.text() for label in panel.imu_values], ["—"] * 3)
 
     def test_feedback_queries_use_classic_remote_frames_and_correct_node(self):
         for axis in self.panel.axes.values():
@@ -544,6 +628,153 @@ class PositionTests(unittest.TestCase):
             with open(filename, encoding="utf-8-sig", newline="") as source:
                 rows = list(csv.DictReader(source))
             self.assertEqual(float(rows[0]["电机1实测电流（A）"]), 2)
+
+    def test_qj886_modbus_angles_share_both_motor_csv_windows(self):
+        sensor = self.panel._imu
+        serial_port = Mock()
+        serial_port.isOpen.return_value = False
+        serial_port.baudRate.return_value = 115200
+        serial_port.write.return_value = 8
+        serial_port.open.side_effect = lambda _mode: setattr(serial_port.isOpen, "return_value", True) or True
+        serial_port.close.side_effect = lambda: setattr(serial_port.isOpen, "return_value", False)
+        self.enterContext(patch.object(sensor, "_port", serial_port))
+        self.addCleanup(self.panel.close_imu)
+        self.assertEqual(self.panel.imu_baud.currentData(), 115200)
+        self.assertEqual(self.panel.imu_address.value(), 10)
+        self.assertEqual(self.panel.imu_frequency.value(), 10)
+        self.panel.imu_frequency.setValue(25)
+        self.assertFalse(self.panel.imu_button.isEnabled())
+        with patch("plugins.liangzhi_position.widget.QSerialPortInfo.availablePorts",
+                   return_value=[Mock(portName=lambda: "COM123")]):
+            self.panel.imu_scan.click()
+        self.panel.imu_port.setCurrentIndex(self.panel.imu_port.findData("COM123"))
+        self.assertEqual(self.settings[self.panel.IMU_PORT_KEY], "COM123")
+        serial_port.open.assert_not_called()
+        self.panel.imu_button.click()
+        serial_port.write.assert_called_once_with(bytes.fromhex("0A 03 00 00 00 06 C4 B3"))
+        self.assertEqual(sensor._timer.interval(), 40)
+        self.panel.frequency.setValue(20)
+        self.assertEqual(sensor._timer.interval(), 40)
+        self.panel.frequency.setValue(10)
+        self.panel.imu_frequency.setValue(50)
+        self.assertEqual(sensor._timer.interval(), 20)
+        self.assertEqual(self.panel.frequency.value(), 10)
+
+        with tempfile.TemporaryDirectory() as directory:
+            filename = Path(directory) / "synchronized.csv"
+            with patch("plugins.liangzhi_position.widget.QFileDialog.getSaveFileName",
+                       return_value=(str(filename), "CSV (*.csv)")):
+                self.panel.record_button.click()
+            recorder = self.panel._recorder
+            self.addCleanup(self.panel.stop_acquisition)
+            start = recorder.started_at
+            self.panel.on_frames([
+                CANFrame(0x029, struct.pack("<ff", 35, 0), timestamp=start + 0.01),
+                CANFrame(0x049, struct.pack("<ff", -35, 0), timestamp=start + 0.03),
+                CANFrame(0x049, struct.pack("<ff", 70, 0), timestamp=start + 0.15),
+            ])
+            # Three low-word-first floats from the manual, in a six-register response.
+            response = bytes.fromhex("0A 03 0C 5E 42 3F 0C FB AA BF 51 05 DB 42 B2 A9 0A")
+            bad_crc = response[:-1] + b"\x00"
+            serial_port.readAll.return_value = QByteArray(bad_crc + response[:7])
+            sensor._receive()
+            self.assertEqual([label.text() for label in self.panel.imu_values], ["—"] * 3)
+            serial_port.readAll.return_value = QByteArray(response[7:])
+            with patch("plugins.liangzhi_position.qj886.time.time", return_value=start + 0.04):
+                sensor._receive()
+            self.assertEqual([label.text() for label in self.panel.imu_values], ["-0.820", "0.548", "89.011"])
+            with patch("plugins.liangzhi_position.recorder.time.monotonic",
+                       return_value=recorder._started_monotonic + 0.23):
+                self.panel.record_button.click()
+            with filename.open(encoding="utf-8-sig", newline="") as source:
+                first, second = csv.DictReader(source)
+            self.assertEqual(float(first["电机1位置（°）"]), 360)
+            self.assertEqual(float(first["电机2位置（°）"]), -360)
+            self.assertAlmostEqual(float(first["QJ886 Pitch（°）"]), -0.8202463, places=6)
+            self.assertAlmostEqual(float(first["QJ886 Roll（°）"]), 0.5483133, places=6)
+            self.assertAlmostEqual(float(first["QJ886 Yaw（°）"]), 89.011436, places=6)
+            self.assertAlmostEqual(datetime.fromisoformat(first["QJ886接收时间"]).timestamp(),
+                                   start + 0.04, places=5)
+            for column in ("QJ886 Pitch（°）", "QJ886 Roll（°）", "QJ886 Yaw（°）", "QJ886接收时间"):
+                self.assertEqual(second[column], "")
+        self.panel.imu_button.click()
+        serial_port.close.assert_called_once()
+        self.assertFalse(sensor._timer.isActive())
+        self.assertEqual([label.text() for label in self.panel.imu_values], ["—"] * 3)
+        self.assertEqual(self.settings[self.panel.IMU_FREQUENCY_KEY], 50)
+        restored = self.plugin.build_widget(self.ctx)
+        self.addCleanup(restored.deleteLater)
+        self.assertEqual(restored.imu_frequency.value(), 50)
+        self.assertFalse(restored._imu.is_open())
+
+    def test_qj886_yaw_zero_wraps_and_is_recorded_for_current_connection(self):
+        panel = self.panel
+        display_updated = QSignalSpy(panel._imu_display_timer.timeout)
+        self.assertFalse(panel.imu_zero_yaw.isEnabled())
+        panel._on_imu_sample(0, (1.5, -2.5, 359.0))
+        self.assertTrue(panel.imu_zero_yaw.isEnabled())
+        panel.imu_zero_yaw.click()
+        self.assertEqual([value.text() for value in panel.imu_values], ["1.500", "-2.500", "0.000"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            filename = Path(directory) / "yaw.csv"
+            with patch("plugins.liangzhi_position.widget.QFileDialog.getSaveFileName",
+                       return_value=(str(filename), "CSV (*.csv)")):
+                panel.record_button.click()
+            recorder = panel._recorder
+            self.addCleanup(panel.stop_acquisition)
+            panel._on_imu_sample(recorder.started_at + 0.02, (1.5, -2.5, 1.0))
+            self.assertTrue(display_updated.wait(1000))
+            self.assertEqual(panel.imu_values[2].text(), "2.000")
+            panel._on_imu_status("ImuTimeout", "")
+            self.assertFalse(panel.imu_zero_yaw.isEnabled())
+            panel._on_imu_sample(recorder.started_at + 0.12, (1.5, -2.5, 357.0))
+            self.assertTrue(display_updated.wait(1000))
+            self.assertEqual(panel.imu_values[2].text(), "-2.000")
+            with patch("plugins.liangzhi_position.recorder.time.monotonic",
+                       return_value=recorder._started_monotonic + 0.23):
+                panel.record_button.click()
+            with filename.open(encoding="utf-8-sig", newline="") as source:
+                rows = list(csv.DictReader(source))
+            self.assertEqual([float(row["QJ886 Yaw（°）"]) for row in rows], [2.0, -2.0])
+            self.assertEqual(float(rows[0]["QJ886 Pitch（°）"]), 1.5)
+            self.assertEqual(float(rows[0]["QJ886 Roll（°）"]), -2.5)
+
+        panel._on_imu_status("ImuDisconnected", "")
+        self.assertFalse(panel.imu_zero_yaw.isEnabled())
+        panel._on_imu_sample(0, (1.5, -2.5, 357.0))
+        self.assertEqual(panel.imu_values[2].text(), "357.000")
+        self.send.assert_not_called()
+
+    def test_qj886_display_coalesces_updates_and_holds_readings_on_transient_errors(self):
+        panel = self.panel
+        display_updated = QSignalSpy(panel._imu_display_timer.timeout)
+        recorder = panel._recorder = Mock()
+        self.addCleanup(setattr, panel, "_recorder", None)
+        panel._on_imu_status("ImuReceiving", "")
+        panel._on_imu_sample(1.0, (1.0, 2.0, 3.0))
+        panel._on_imu_sample(1.01, (2.0, 3.0, 4.0))
+        panel._on_imu_sample(1.02, (3.0, 4.0, 5.0))
+        self.assertEqual([label.text() for label in panel.imu_values], ["1.000", "2.000", "3.000"])
+        self.assertEqual(recorder.add_angles.call_count, 3)
+        recorder.add_angles.assert_called_with((3.0, 4.0, 5.0), 1.02)
+        self.assertTrue(display_updated.wait(1000))
+        self.assertEqual([label.text() for label in panel.imu_values], ["3.000", "4.000", "5.000"])
+
+        for status, detail in (("ImuTimeout", ""), ("ImuModbusError", "0x02"), ("ImuInvalidAngles", "")):
+            with self.subTest(status=status):
+                panel._on_imu_status(status, detail)
+                self.assertEqual([label.text() for label in panel.imu_values], ["3.000", "4.000", "5.000"])
+                self.assertFalse(panel.imu_zero_yaw.isEnabled())
+                self.assertEqual(panel.imu_status.text(), tr("ImuLastSample").format(
+                    status=tr(status).format(detail=detail)))
+
+        panel._on_imu_status("ImuReceiving", "")
+        panel._on_imu_sample(2.0, (4.0, 5.0, 6.0))
+        self.assertTrue(panel._imu_display_timer.isActive())
+        panel._on_imu_status("ImuDisconnected", "")
+        self.assertFalse(panel._imu_display_timer.isActive())
+        self.assertEqual([label.text() for label in panel.imu_values], ["—"] * 3)
 
     def test_polling_option_is_remembered_and_resumes_after_reconnect(self):
         self.panel.frequency.setValue(25)

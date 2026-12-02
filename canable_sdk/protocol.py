@@ -70,6 +70,10 @@ _ERR4_CAN_L_NAMES = {
 }
 
 
+class TxEchoExhaustedError(RuntimeError):
+    """Every TX marker is still reserved for a previous transmission."""
+
+
 class _ElmueProtocol:
     def __init__(self):
         self._buffer = bytearray()
@@ -98,7 +102,8 @@ class _ElmueProtocol:
                 if self._next_marker not in self._tx_frames:
                     self._tx_frames[self._next_marker] = snapshot
                     return self._next_marker
-        raise RuntimeError("all TX markers are awaiting echoes; receive frames or recover CAN")
+        raise TxEchoExhaustedError(
+            "all TX markers are awaiting echoes; receive frames or recover CAN")
 
     def clear(self):
         self.reset_rx()

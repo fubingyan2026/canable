@@ -139,7 +139,56 @@ class MitRampTests(unittest.TestCase):
         self.assertFalse(self.panel._mit_timer.isActive())
         self.assertFalse(self.panel._mit_read_timer.isActive())
 
-    def test_disconnect_cancels_waiting_and_reconnect_reads_again(self):
+    def test_angle_limits_restore_separately_for_mirror_and_single(self):
+        self.panel._auto_send_chk.setChecked(True)
+        self.panel._target_min_spin.setValue(-12.3)
+        self.panel._target_max_spin.setValue(8.7)
+        self.assertEqual(self.panel._pos_slider.minimum(), -123)
+        self.assertEqual(self.panel._pos_slider.maximum(), 87)
+        self.assertIn("-8.7~12.3°", self.panel._fb_head[1].text())
+
+        self.panel._mirror_chk.setChecked(False)
+        self.assertEqual(self.panel._target_limits(), (-180.0, 180.0))
+        self.panel._target_max_spin.setValue(-5)
+        self.panel._target_min_spin.setValue(-20)
+        reopened = JuxieMotorPanel(self.ctx)
+        self.addCleanup(reopened.deleteLater)
+        self.assertEqual(reopened._target_limits(), (-20.0, -5.0))
+        self.assertEqual(reopened._pos_slider.value(), -50)
+        reopened._mirror_chk.setChecked(True)
+        self.assertEqual(reopened._target_limits(), (-12.3, 8.7))
+        self.assertEqual(self.ctx.frames, [])
+
+    def test_pending_manual_move_uses_updated_limits(self):
+        self.panel._send_btn.click()
+        self.panel._target_max_spin.setValue(3)
+        self.assertEqual([frame.can_id for frame in self.ctx.frames], [P.SYNC_ID])
+        self.panel.on_frames([feedback(1, 0), feedback(2, 0)])
+        for _ in range(3):
+            self.panel._on_mit_tick()
+        self.assert_positions(3, -3)
+        self.assertFalse(self.panel._mit_timer.isActive())
+
+    def test_wave_uses_saved_signed_endpoints_and_stops_at_lower_angle(self):
+        self.panel._target_min_spin.setValue(-20)
+        self.panel._wave_min_spin.setValue(-10)
+        self.panel._wave_amp_spin.setValue(-2)
+        reopened = JuxieMotorPanel(self.ctx)
+        self.addCleanup(reopened.deleteLater)
+        self.addCleanup(reopened.on_deactivating)
+        self.assertEqual(self.ctx.frames, [])
+        self.assertEqual(reopened._wave_pos(0), -10)
+        self.assertEqual(reopened._wave_pos(1.5), -2)
+        self.assertEqual(reopened._wave_pos(8), -10)
+        reopened._wave_log_chk.setChecked(False)
+        reopened._start_wave(randomize=True)
+        reopened._wave_update_cycle(0)
+        self.assertGreaterEqual(reopened._wave_pos(1.5), -8.4)
+        self.assertLessEqual(reopened._wave_pos(1.5), -2)
+        reopened._stop_wave()
+        self.assert_positions(-10, 10)
+
+    def test_disconnect_cancels_waiting_until_user_restarts(self):
         self.panel._mirror_chk.setChecked(False)
         self.panel._mit_cont_chk.setChecked(True)
         self.ctx.connected = False
@@ -147,6 +196,9 @@ class MitRampTests(unittest.TestCase):
         self.assertFalse(self.panel._mit_read_timer.isActive())
         self.ctx.connected = True
         self.panel.on_connect()
+        self.assertEqual([f.can_id for f in self.ctx.frames], [P.SYNC_ID])
+        self.assertFalse(self.panel._mit_cont_chk.isChecked())
+        self.panel._mit_cont_chk.setChecked(True)
         self.panel.on_frames([feedback(1, -32768)])
         self.assertEqual([f.can_id for f in self.ctx.frames[:2]], [P.SYNC_ID, P.SYNC_ID])
         self.assert_positions(-180.0)
