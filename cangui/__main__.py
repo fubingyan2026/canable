@@ -7,6 +7,7 @@
 import sys
 import os
 import logging
+from logging.handlers import RotatingFileHandler
 from datetime import datetime
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -48,8 +49,10 @@ def setup_logging():
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    # 文件 handler：DEBUG 级别，覆盖所有细节
-    file_h = logging.FileHandler(log_path, encoding="utf-8")
+    # 文件 handler：DEBUG 级别，按 20MB 轮转保留 5 份，避免长跑占满磁盘
+    file_h = RotatingFileHandler(
+        log_path, maxBytes=20 * 1024 * 1024, backupCount=5, encoding="utf-8"
+    )
     file_h.setLevel(logging.DEBUG)
     file_h.setFormatter(fmt)
 

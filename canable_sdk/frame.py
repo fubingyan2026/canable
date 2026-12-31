@@ -20,6 +20,14 @@ from .constants import (
     ERID_Controller_problem, ERID_Protocol_violation, ERID_Transceiver_error,
     ERID_Bus_error, ERID_Controller_restarted,
     ER1_Rx_Buffer_Overflow, ER1_Tx_Buffer_Overflow,
+    ER1_Rx_Errors_at_warning_level, ER1_Tx_Errors_at_warning_level,
+    ER1_Rx_Passive_status_reached, ER1_Tx_Passive_status_reached,
+    ER1_Bus_is_back_active,
+    ER2_Single_bit_error, ER2_Frame_format_error, ER2_Bit_stuffing_error,
+    ER2_Unable_to_send_dominant_bit, ER2_Unable_to_send_recessive_bit,
+    ER2_Bus_overload, ER2_Active_error_announcement, ER2_Transmission_error,
+    APP_CanRxFail, APP_CanTxFail, APP_CanTxOverflow,
+    APP_UsbInOverflow, APP_CanTxTimeout,
 )
 
 
@@ -63,6 +71,7 @@ class CANFrame:
     is_tx:       bool  = False
     _error_info: str   = ""
     _rx_overflow: bool = field(default=False, repr=False, compare=False, kw_only=True)
+    _error_detail: Optional[dict] = field(default=None, repr=False, compare=False, kw_only=True)
 
     def __post_init__(self):
         if not isinstance(self.data, bytes):
@@ -261,11 +270,63 @@ class CANFrame:
                 parts.append("CRC-ERR")
             controller_flags = (data[1] if can_id_full & ERID_Controller_problem and len(data) >= 2
                                 else 0)
-            rx_overflow = bool(controller_flags & ER1_Rx_Buffer_Overflow)
+            byte1 = data[1] if len(data) >= 2 else 0
+            byte2 = data[2] if len(data) >= 3 else 0
+            byte3 = data[3] if len(data) >= 4 else 0
+            byte4 = data[4] if len(data) >= 5 else 0
+            app_flags = data[5] if len(data) >= 6 else 0
+            tx_err = data[6] if len(data) >= 7 else 0
+            rx_err = data[7] if len(data) >= 8 else 0
+            rx_overflow = bool((controller_flags & ER1_Rx_Buffer_Overflow)
+                               or (app_flags & APP_UsbInOverflow))
             if rx_overflow:
                 parts.append("RX-OVERFLOW")
-            if controller_flags & ER1_Tx_Buffer_Overflow:
+            if (controller_flags & ER1_Tx_Buffer_Overflow) or (app_flags & APP_CanTxOverflow):
                 parts.append("TX-OVERFLOW")
+            if byte1 & (ER1_Rx_Passive_status_reached | ER1_Tx_Passive_status_reached):
+                parts.append("ERROR-PASSIVE")
+            elif byte1 & (ER1_Rx_Errors_at_warning_level | ER1_Tx_Errors_at_warning_level):
+                parts.append("ERROR-WARNING")
+            if byte1 & ER1_Rx_Errors_at_warning_level:
+                parts.append("RX-WARNING")
+            if byte1 & ER1_Tx_Errors_at_warning_level:
+                parts.append("TX-WARNING")
+            if byte1 & ER1_Rx_Passive_status_reached:
+                parts.append("RX-PASSIVE")
+            if byte1 & ER1_Tx_Passive_status_reached:
+                parts.append("TX-PASSIVE")
+            if byte1 & ER1_Bus_is_back_active:
+                parts.append("BACK-ACTIVE")
+            if byte2:
+                vio = []
+                if byte2 & ER2_Single_bit_error:
+                    vio.append("SINGLE-BIT")
+                if byte2 & ER2_Frame_format_error:
+                    vio.append("FRAME-FORMAT")
+                if byte2 & ER2_Bit_stuffing_error:
+                    vio.append("BIT-STUFF")
+                if byte2 & ER2_Unable_to_send_dominant_bit:
+                    vio.append("NO-DOMINANT")
+                if byte2 & ER2_Unable_to_send_recessive_bit:
+                    vio.append("NO-RECESSIVE")
+                if byte2 & ER2_Bus_overload:
+                    vio.append("BUS-OVERLOAD")
+                if byte2 & ER2_Active_error_announcement:
+                    vio.append("ACTIVE-ERR")
+                if byte2 & ER2_Transmission_error:
+                    vio.append("TX-ERR")
+                if vio:
+                    parts.append("VIOLATION:" + "+".join(vio))
+            if (app_flags & APP_CanTxTimeout) and "TX-TIMEOUT" not in parts:
+                parts.append("TX-TIMEOUT")
+            if app_flags & APP_CanRxFail:
+                parts.append("RX-FAIL")
+            if app_flags & APP_CanTxFail:
+                parts.append("TX-FAIL")
+            if app_flags & APP_UsbInOverflow:
+                parts.append("USB-OVERFLOW")
+            if tx_err or rx_err:
+                parts.append(f"TEC={tx_err} REC={rx_err}")
             if not parts:
                 parts.append(f"ERR-0x{can_id_full & ~CAN_ID_Error:02X}")
             return cls(
@@ -273,6 +334,16 @@ class CANFrame:
                 timestamp=ts, is_tx=False,
                 _error_info=" ".join(parts),
                 _rx_overflow=rx_overflow,
+                _error_detail={
+                    "err_id": can_id_full & ~CAN_ID_Error,
+                    "bus_flags": byte1,
+                    "proto_flags": byte2,
+                    "location": byte3,
+                    "transceiver": byte4,
+                    "app_flags": app_flags,
+                    "tec": tx_err,
+                    "rec": rx_err,
+                },
             )
 
         is_tx = (echo_id != ECHO_RxData)

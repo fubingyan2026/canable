@@ -58,6 +58,15 @@ CLEAR_BURST_MS = 15
 CLEAR_WATCH_MS = 1500
 MIT_READ_MS = 1000
 DEFAULT_SLEW_DPS = 60.0
+DEFAULT_MAX_FOLLOW_ERR_DEG = 5.0
+FEEDBACK_PROBE_S = 0.15
+FEEDBACK_STALE_S = 0.50
+FEEDBACK_LOST_S = 1.50
+DEFAULT_OVERTEMP_LIMIT_C = 85.0
+FAULT_PERSIST_STOP_S = 2.0
+ENDURANCE_LOG_INTERVAL_S = 600.0
+ENDURANCE_LOG_CYCLES = 100
+RESUME_PROBE_MS = 500
 
 # SDO 序列逐帧间隔（6040h 使能序列 + 6060h 模式 + 6071h 目标）
 SDO_STEP_MS = 40
@@ -117,6 +126,8 @@ class _ConfigStore:
         "tq_zero_mode": "offset",
         "mit_interval": 20,
         "slew_dps": DEFAULT_SLEW_DPS,
+        "max_follow_err": DEFAULT_MAX_FOLLOW_ERR_DEG,
+        "overtemp_limit_c": DEFAULT_OVERTEMP_LIMIT_C,
         "clear_interval": 10,
         "wave_amp": 30.0,
         "wave_min": 0.0,
@@ -154,9 +165,28 @@ class JuxieMotorPanel(QWidget):
         # 两台电机反馈：[0]=主电机, [1]=镜像电机
         self._fb: list = [None, None]
         self._last_rx: list = [0.0, 0.0]
+        self._last_rx_mono: list[float] = [0.0, 0.0]
+        self._last_rx_wall_at_mono: list[float] = [0.0, 0.0]
+        self._motor_fault_since: list[float | None] = [None, None]
+        self._wave_log_errors = 0
+        self._run_started_mono = 0.0
+        self._run_cycles = 0
+        self._run_peak_temp = 0.0
+        self._run_peak_follow_err = 0.0
+        self._run_stale_events = 0
+        self._run_fault_events = 0
+        self._last_milestone_mono = 0.0
+        self._last_milestone_cycles = 0
+        self._mit_stale_active = False
+        self._mit_paused = False
 
         # 周期往复状态需在 _load_config() 之前就绪（_update_wave_info 会读取）
         self._wave_on = False
+        self._wave_phase = "idle"       # idle | reading | approach | running | returning | paused
+        self._wave_resume_phase = "approach"
+        self._run_cycles_base = 0
+        self._wave_read_after = 0.0
+        self._wave_stale_since: float | None = None
         self._wave_t0 = 0.0
         self._wave_rand = False          # 随机幅值模式
         self._wave_fraction = 1.0       # 随机模式下每周期重取行程比例
@@ -164,6 +194,13 @@ class JuxieMotorPanel(QWidget):
         self._wave_log_file = None
         self._wave_log_rows = 0
         self._wave_last_cycle = -1
+        self._last_probe_ts = 0.0
+        self._sync_target_pending = False
+        self._sync_target_after = 0.0
+        self._single_sync_pending = False
+        self._single_csp_target: float | None = None
+        self._single_csp_pos: float | None = None
+        self._single_csp_read_after = 0.0
 
         # 清除故障脉冲
         self._clear_burst_left = 0
@@ -194,6 +231,7 @@ class JuxieMotorPanel(QWidget):
 
         # MIT 位置斜坡。单次发送锁定目标，连续发送实时读取滑块。
         self._mit_target: float | None = None
+        self._mit_sync_slider = False
         self._mit_positions: tuple[float, ...] = ()
         self._mit_read_after = 0.0
         self._mit_read_timer = QTimer(self)
@@ -205,6 +243,22 @@ class JuxieMotorPanel(QWidget):
         self._mit_timer.setInterval(self._mit_interval_spin.value())
         self._mit_timer.timeout.connect(self._on_mit_tick)
 
+        # 实时位置同步定时器（MIT / 单执行器共用读取超时）
+        self._sync_target_timer = QTimer(self)
+        self._sync_target_timer.setSingleShot(True)
+        self._sync_target_timer.setInterval(MIT_READ_MS)
+        self._sync_target_timer.timeout.connect(self._on_sync_target_timeout)
+
+        # 单执行器 CSP 位置斜坡定时器
+        self._single_csp_read_timer = QTimer(self)
+        self._single_csp_read_timer.setSingleShot(True)
+        self._single_csp_read_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._single_csp_read_timer.timeout.connect(self._on_single_csp_read_timeout)
+        self._single_csp_timer = QTimer(self)
+        self._single_csp_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._single_csp_timer.setInterval(self._mit_interval_spin.value())
+        self._single_csp_timer.timeout.connect(self._on_single_csp_tick)
+
         # 周期清错（清错脉冲 + 释放帧，保证每次都有 0→1 跳变）
         self._auto_clear_timer = QTimer(self)
         self._auto_clear_timer.setInterval(int(self._cfg.get("clear_interval")))
@@ -215,9 +269,19 @@ class JuxieMotorPanel(QWidget):
         self._clear_release_timer.timeout.connect(self._on_clear_release)
 
         # 周期往复（下限角 ↔ 上限角）
+        self._wave_read_timer = QTimer(self)
+        self._wave_read_timer.setSingleShot(True)
+        self._wave_read_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._wave_read_timer.timeout.connect(self._on_wave_read_timeout)
         self._wave_timer = QTimer(self)
+        self._wave_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._wave_timer.setInterval(int(self._cfg.get("wave_interval")))
         self._wave_timer.timeout.connect(self._on_wave_tick)
+
+        # 电机失联暂停后的重连探测定时器
+        self._resume_probe_timer = QTimer(self)
+        self._resume_probe_timer.setInterval(RESUME_PROBE_MS)
+        self._resume_probe_timer.timeout.connect(self._on_resume_probe_tick)
 
         # SDO 序列发送
         self._sdo_timer = QTimer(self)
@@ -230,6 +294,11 @@ class JuxieMotorPanel(QWidget):
         self._sdo_read_timer.setSingleShot(True)
         self._sdo_read_timer.setInterval(SDO_READ_MS)
         self._sdo_read_timer.timeout.connect(self._on_sdo_read_timeout)
+
+        # 1 Hz 离线看门狗与长跑统计刷新
+        self._fb_age_timer = QTimer(self)
+        self._fb_age_timer.setInterval(1000)
+        self._fb_age_timer.timeout.connect(self._refresh_feedback_ages)
 
     # ── UI 构建 ──
 
@@ -436,7 +505,19 @@ class JuxieMotorPanel(QWidget):
         self._tq_zero_combo.addItem(_("Juxie.TorqueZeroSigned"), "signed")
         self._tq_zero_combo.setToolTip(_("Juxie.TorqueZeroTip"))
         self._tq_zero_combo.currentIndexChanged.connect(self._on_tq_zero_changed)
-        tuning_grid.addWidget(self._tq_zero_combo, 3, 1, 1, 5)
+        tuning_grid.addWidget(self._tq_zero_combo, 3, 1, 1, 2)
+
+        self._overtemp_label = QLabel(_("Juxie.OvertempLimit"))
+        tuning_grid.addWidget(self._overtemp_label, 3, 3)
+        self._overtemp_spin = _FloatSpin()
+        self._overtemp_spin.setRange(0.0, 150.0)
+        self._overtemp_spin.setDecimals(1)
+        self._overtemp_spin.setSingleStep(5.0)
+        self._overtemp_spin.setValue(DEFAULT_OVERTEMP_LIMIT_C)
+        self._overtemp_spin.setToolTip(_("Juxie.OvertempTip"))
+        self._overtemp_spin.valueChanged.connect(self._on_overtemp_changed)
+        tuning_grid.addWidget(self._overtemp_spin, 3, 4)
+        tuning_grid.addWidget(self._unit_label(_("Juxie.Unit.Celsius"), 30), 3, 5)
 
         for spin in (self._vel_spin, self._kp_spin, self._kd_spin,
                      self._torque_spin):
@@ -506,7 +587,18 @@ class JuxieMotorPanel(QWidget):
         self._slew_spin.setToolTip(_("Juxie.SlewTip"))
         self._slew_spin.valueChanged.connect(self._on_slew_changed)
         cont_row.addWidget(self._slew_spin)
-        cont_row.addWidget(self._unit_label(_("Juxie.Unit.DegS"), 54))
+        cont_row.addWidget(self._unit_label(_("Juxie.Unit.DegS"), 44))
+        self._follow_err_label = QLabel(_("Juxie.MaxFollowErr"))
+        cont_row.addWidget(self._follow_err_label)
+        self._follow_err_spin = _FloatSpin()
+        self._follow_err_spin.setRange(0.5, 45.0)
+        self._follow_err_spin.setDecimals(1)
+        self._follow_err_spin.setSingleStep(0.5)
+        self._follow_err_spin.setValue(DEFAULT_MAX_FOLLOW_ERR_DEG)
+        self._follow_err_spin.setToolTip(_("Juxie.MaxFollowErrTip"))
+        self._follow_err_spin.valueChanged.connect(self._on_follow_err_changed)
+        cont_row.addWidget(self._follow_err_spin)
+        cont_row.addWidget(self._unit_label(_("Juxie.Unit.Deg"), 24))
         cont_row.addStretch(1)
         outer.addLayout(cont_row)
 
@@ -524,6 +616,10 @@ class JuxieMotorPanel(QWidget):
             self._on_clear_interval_changed)
         clear_row.addWidget(self._clear_interval_spin)
         clear_row.addWidget(self._unit_label(_("Juxie.Unit.Ms")))
+        self._sync_pos_btn = QPushButton(_("Juxie.SyncTarget"))
+        self._sync_pos_btn.setToolTip(_("Juxie.SyncTargetTip"))
+        self._sync_pos_btn.clicked.connect(self._on_sync_target_pos)
+        clear_row.addWidget(self._sync_pos_btn)
         clear_row.addStretch(1)
         outer.addLayout(clear_row)
 
@@ -590,10 +686,16 @@ class JuxieMotorPanel(QWidget):
             self._single_texts.append((widget, key))
             row.addWidget(widget)
         lay.addLayout(row)
+        single_btns = QHBoxLayout()
         self._single_send = QPushButton(_("Juxie.Single.Send"))
         self._single_texts.append((self._single_send, "Juxie.Single.Send"))
         self._single_send.clicked.connect(self._on_single_send)
-        lay.addWidget(self._single_send)
+        single_btns.addWidget(self._single_send, 1)
+        self._single_sync_btn = QPushButton(_("Juxie.SingleSync"))
+        self._single_texts.append((self._single_sync_btn, "Juxie.SingleSync"))
+        self._single_sync_btn.clicked.connect(self._on_single_sync_pos)
+        single_btns.addWidget(self._single_sync_btn)
+        lay.addLayout(single_btns)
         self._single_frame = QLabel()
         self._single_frame.setTextInteractionFlags(Qt.TextSelectableByMouse)
         lay.addWidget(self._single_frame)
@@ -625,6 +727,8 @@ class JuxieMotorPanel(QWidget):
         self._single_target_hint.setText(_(key))
         self._single_accel.setEnabled(mode in (1, 2))
         self._single_velocity.setEnabled(mode == 1)
+        if hasattr(self, "_single_sync_btn"):
+            self._single_sync_btn.setEnabled(mode in (1, 3))
 
     def _on_single_mode_changed(self):
         # 不把上一模式的目标值带进另一种单位，也不在选择模式时发帧。
@@ -642,17 +746,120 @@ class JuxieMotorPanel(QWidget):
         self._sdo_queue = []
         self._sdo_expect_mode = 0
         self._sdo_retry_args = None
+        mode = self._single_mode.currentData()
+        enable = self._single_enable.isChecked()
+        target = self._single_target.value()
+        accel = self._single_accel.value()
+        velocity = self._single_velocity.value()
+
+        if enable and mode == 3:
+            self._start_single_csp(target)
+            return
+
+        if enable and mode == 1 and (accel == 0 or velocity == 0):
+            fb = self._fb[0]
+            age = self._feedback_age(0)
+            max_err = self._follow_err_spin.value()
+            if fb is None or age >= FEEDBACK_STALE_S or abs(target - fb.position) > max_err:
+                self._ctx.status_message(
+                    _("Juxie.SingleProfileGuard").format(err=max_err), 5000)
+                self._send_sync()
+                return
+
+        self._send_single_frame(mode, target, accel, velocity)
+
+    def _send_single_frame(self, mode: int, target: float,
+                           accel: int = 0, velocity: int = 0,
+                           *, clear_err: bool | None = None,
+                           cyclic: bool = False):
+        if clear_err is None:
+            clear_err = self._single_clear.isChecked()
         frame = P.build_single_control_units(
             self._dev_id_spin.value(), self._single_enable.isChecked(),
-            self._single_brake.isChecked(), self._single_clear.isChecked(),
-            self._single_mode.currentData(), self._single_target.value(),
-            self._single_accel.value(), self._single_velocity.value(),
+            self._single_brake.isChecked(), clear_err,
+            mode, target, accel, velocity,
             fd=self._ctx.is_fd_mode())
-        self._ctx.send_frame(frame)
-        self._single_clear.setChecked(False)
+        if cyclic:
+            self._send_cyclic_frame(
+                frame,
+                slot_key=("juxie_csp", self._dev_id_spin.value()),
+                interval_ms=self._single_csp_timer.interval(),
+            )
+        else:
+            self._ctx.send_frame(frame)
+        if clear_err:
+            self._single_clear.setChecked(False)
         self._single_frame.setText(
             f"0x{frame.can_id:03X}  DLC=7  {frame.data.hex(' ').upper()}")
-        self._ctx.status_message(_("Juxie.Single.Sent"), 4000)
+        if not cyclic:
+            self._ctx.status_message(_("Juxie.Single.Sent"), 4000)
+
+    def _start_single_csp(self, target: float):
+        self._stop_single_csp()
+        self._single_csp_target = float(target)
+        self._single_csp_read_after = time.time()
+        if self._send_sync():
+            self._single_csp_read_timer.start(MIT_READ_MS)
+            self._ctx.status_message(_("Juxie.MitReading"), MIT_READ_MS)
+
+    def _stop_single_csp(self):
+        self._single_csp_read_timer.stop()
+        self._single_csp_timer.stop()
+        self._single_csp_target = None
+        self._single_csp_pos = None
+        self._cancel_cyclic_slots()
+
+    def _on_single_csp_read_timeout(self):
+        self._stop_single_csp()
+        self._ctx.status_message(_("Juxie.MitReadTimeout"), 4000)
+
+    def _try_begin_single_csp(self):
+        fb = self._fb[0]
+        if fb is None or self._last_rx[0] < self._single_csp_read_after:
+            return
+        if abs(fb.position) > self._pos_max_spin.value():
+            self._stop_single_csp()
+            self._ctx.status_message(_("Juxie.MitPositionOutOfRange"), 4000)
+            return
+        self._single_csp_read_timer.stop()
+        self._single_csp_pos = max(-180.0, min(180.0, fb.position))
+        self._send_single_frame(3, self._single_csp_pos, 0, 0)
+        self._single_csp_timer.setInterval(self._mit_interval_spin.value())
+        self._single_csp_timer.start()
+        self._ctx.status_message(
+            _("Juxie.SingleCspRamping").format(target=self._single_csp_target or 0.0),
+            3000)
+
+    def _on_single_csp_tick(self):
+        if not self._ctx.is_connected() or self._single_csp_target is None or self._single_csp_pos is None:
+            self._stop_single_csp()
+            return
+        health = self._check_feedback_health(1)
+        if health == "lost":
+            self._stop_single_csp()
+            self._ctx.status_message(_("Juxie.FeedbackLostStop"), 4000)
+            return
+        max_err = self._follow_err_spin.value()
+        fb0 = self._fb[0]
+        if health == "stale":
+            hold = self._single_csp_pos
+            if fb0 is not None:
+                hold = max(fb0.position - max_err, min(fb0.position + max_err, hold))
+            self._single_csp_pos = max(-180.0, min(180.0, hold))
+            self._send_single_frame(3, self._single_csp_pos, 0, 0, clear_err=False, cyclic=True)
+            self._ctx.status_message(_("Juxie.FeedbackStaleHold"), 1500)
+            return
+        goal = max(-180.0, min(180.0, self._single_csp_target))
+        step = self._slew_spin.value() * self._single_csp_timer.interval() / 1000.0
+        cand = goal if abs(goal - self._single_csp_pos) <= step else (
+            self._single_csp_pos + math.copysign(step, goal - self._single_csp_pos))
+        if fb0 is not None:
+            cand = max(fb0.position - max_err, min(fb0.position + max_err, cand))
+        self._single_csp_pos = max(-180.0, min(180.0, cand))
+        arrived = abs(self._single_csp_pos - goal) <= 1e-6
+        self._send_single_frame(3, self._single_csp_pos, 0, 0, clear_err=False, cyclic=not arrived)
+        if arrived:
+            self._stop_single_csp()
 
     def _build_sdo(self) -> QWidget:
         box = self._section("Juxie.Sdo", page=True)
@@ -721,9 +928,13 @@ class JuxieMotorPanel(QWidget):
         return True
 
     def _stop_mode_conflicts(self):
-        """切换运行模式前停止 MIT 发送。"""
+        """切换运行模式前停止 MIT / 往复 / CSP 发送。"""
         self._mit_cont_chk.setChecked(False)
         self._stop_mit()
+        self._stop_single_csp()
+        self._sync_target_pending = False
+        self._single_sync_pending = False
+        self._sync_target_timer.stop()
         if self._wave_on:
             self._stop_wave(return_to_lower=False)
         if self._auto_clear_chk.isChecked():
@@ -1037,6 +1248,15 @@ class JuxieMotorPanel(QWidget):
         self._slew_spin.setValue(self._cfg.get("slew_dps") or DEFAULT_SLEW_DPS)
         self._slew_spin.blockSignals(False)
 
+        self._follow_err_spin.blockSignals(True)
+        self._follow_err_spin.setValue(
+            float(self._cfg.get("max_follow_err") or DEFAULT_MAX_FOLLOW_ERR_DEG))
+        self._follow_err_spin.blockSignals(False)
+
+        self._overtemp_spin.blockSignals(True)
+        self._overtemp_spin.setValue(float(self._cfg.get("overtemp_limit_c")))
+        self._overtemp_spin.blockSignals(False)
+
         self._clear_interval_spin.blockSignals(True)
         self._clear_interval_spin.setValue(int(self._cfg.get("clear_interval")))
         self._clear_interval_spin.blockSignals(False)
@@ -1156,7 +1376,15 @@ class JuxieMotorPanel(QWidget):
             self._on_motor_ids_changed()
 
     def _on_motor_ids_changed(self):
+        self._resume_probe_timer.stop()
+        self._mit_paused = False
         self._stop_mit()
+        self._stop_single_csp()
+        self._sync_target_pending = False
+        self._single_sync_pending = False
+        self._sync_target_timer.stop()
+        if self._wave_on:
+            self._stop_wave(return_to_lower=False)
         self._update_id_label()
         self._clear_feedback_display()
         self._update_mit_timer()
@@ -1244,6 +1472,8 @@ class JuxieMotorPanel(QWidget):
         self._cfg.set("brake", self._brake_chk.isChecked())
         if self._enable_chk.isChecked() and self._brake_chk.isChecked():
             self._restart_mit_if_active()
+            if self._wave_on and self._wave_phase not in ("reading", "paused"):
+                self._start_wave(randomize=self._wave_rand)
 
     def _on_auto_send_changed(self, checked):
         self._cfg.set("auto_send", bool(checked))
@@ -1366,23 +1596,278 @@ class JuxieMotorPanel(QWidget):
     def _on_mit_interval_changed(self, value: int):
         self._cfg.set("mit_interval", int(value))
         self._mit_timer.setInterval(int(value))
+        self._single_csp_timer.setInterval(int(value))
 
     def _on_slew_changed(self, value: float):
         self._cfg.set("slew_dps", float(value))
+
+    def _on_follow_err_changed(self, value: float):
+        self._cfg.set("max_follow_err", float(value))
+
+    def _on_overtemp_changed(self, value: float):
+        self._cfg.set("overtemp_limit_c", float(value))
+
+    def _feedback_age(self, m: int) -> float:
+        if self._fb[m] is None:
+            return float("inf")
+        if self._last_rx_mono[m] > 0.0 and self._last_rx[m] == self._last_rx_wall_at_mono[m]:
+            return max(0.0, time.monotonic() - self._last_rx_mono[m])
+        return max(0.0, time.time() - self._last_rx[m])
+
+    def _send_cyclic_frame(self, frame: CANFrame, *, slot_key: object, interval_ms: int):
+        fn = getattr(self._ctx, "send_latest_frame", None)
+        if fn is not None:
+            fn(frame, max(0.05, interval_ms * 2.5 / 1000.0),
+               interval_ms=interval_ms, slot_key=slot_key)
+        else:
+            self._ctx.send_frame(frame)
+
+    def _cancel_cyclic_slots(self):
+        fn = getattr(self._ctx, "cancel_latest_frame", None)
+        if fn is None:
+            return
+        for dev_id in set(self._zero_ids()):
+            fn(slot_key=("juxie_mit", dev_id))
+            fn(slot_key=("juxie_csp", dev_id))
+
+    def _is_actively_controlling(self) -> bool:
+        return (
+            self._mit_timer.isActive()
+            or self._wave_phase in ("approach", "running", "returning")
+            or self._single_csp_timer.isActive()
+        )
+
+    def _emergency_stop_control(self, message: str):
+        self._resume_probe_timer.stop()
+        self._mit_paused = False
+        with QSignalBlocker(self._mit_cont_chk):
+            self._mit_cont_chk.setChecked(False)
+        self._stop_mit()
+        self._stop_wave(return_to_lower=False)
+        self._stop_single_csp()
+        logger.warning("Juxie safety stop: %s", message)
+        self._ctx.status_message(message, 6000)
+
+    def _check_resume_safety(self) -> bool:
+        limit = self._overtemp_spin.value()
+        ids = self._motor_ids()
+        for m in range(len(ids)):
+            fb = self._fb[m]
+            if fb is None:
+                return False
+            dev_id = ids[m]
+            if limit > 0 and fb.temperature >= limit:
+                self._emergency_stop_control(
+                    _("Juxie.OvertempStop").format(dev_id=dev_id, temp=fb.temperature, limit=limit)
+                )
+                return False
+            if (fb.error_code != 0 or fb.has_error) and not self._auto_clear_chk.isChecked():
+                self._run_fault_events += 1
+                self._emergency_stop_control(
+                    _("Juxie.MotorFaultStop").format(dev_id=dev_id, code=fb.error_code)
+                )
+                return False
+        return True
+
+    def _on_resume_probe_tick(self):
+        if not (self._wave_phase == "paused" or self._mit_paused):
+            self._resume_probe_timer.stop()
+            return
+        if self._ctx.is_connected() and self._ctx.is_fd_mode():
+            self._send_sync()
+
+    def _check_motor_safety(self, m: int, fb: P.FeedbackData):
+        has_fault = fb.error_code != 0 or fb.has_error
+        if not self._is_actively_controlling():
+            if not has_fault:
+                self._motor_fault_since[m] = None
+            return
+        ids = self._motor_ids()
+        dev_id = ids[m] if m < len(ids) else m
+        limit = self._overtemp_spin.value()
+        if limit > 0 and fb.temperature >= limit:
+            self._emergency_stop_control(
+                _("Juxie.OvertempStop").format(dev_id=dev_id, temp=fb.temperature, limit=limit)
+            )
+            return
+        if has_fault:
+            if not self._auto_clear_chk.isChecked():
+                self._run_fault_events += 1
+                self._emergency_stop_control(
+                    _("Juxie.MotorFaultStop").format(dev_id=dev_id, code=fb.error_code)
+                )
+                return
+            now = time.monotonic()
+            if self._motor_fault_since[m] is None:
+                self._motor_fault_since[m] = now
+            elif now - self._motor_fault_since[m] >= FAULT_PERSIST_STOP_S:
+                self._run_fault_events += 1
+                self._motor_fault_since[m] = None
+                self._emergency_stop_control(
+                    _("Juxie.MotorFaultPersistStop").format(
+                        dev_id=dev_id, code=fb.error_code, sec=FAULT_PERSIST_STOP_S
+                    )
+                )
+        else:
+            self._motor_fault_since[m] = None
+
+    def _refresh_feedback_ages(self):
+        for m in range(len(self._motor_ids())):
+            if self._fb[m] is not None:
+                age = self._feedback_age(m)
+                if age < 2.0:
+                    self._fb_update[m].setText(f"{_('Juxie.LastUpdate')}: {age:.1f}s")
+                    style.set_text_color(self._fb_update[m], style.LOAD_LOW)
+                else:
+                    self._fb_update[m].setText(_("Juxie.Offline"))
+                    style.set_text_color(self._fb_update[m], style.LOAD_MID)
+        if self._wave_phase == "running":
+            self._update_wave_info()
+            self._maybe_log_endurance_milestone()
+
+    def _reset_endurance_metrics(self):
+        now = time.monotonic()
+        self._run_started_mono = now
+        self._run_cycles = 0
+        self._run_peak_temp = max(
+            (fb.temperature for fb in self._fb if fb is not None), default=0.0
+        )
+        self._run_peak_follow_err = 0.0
+        self._run_stale_events = 0
+        self._run_fault_events = 0
+        self._last_milestone_mono = now
+        self._last_milestone_cycles = 0
+
+    def _format_elapsed(self, seconds: float) -> str:
+        secs = max(0, int(seconds))
+        h, rem = divmod(secs, 3600)
+        m, s = divmod(rem, 60)
+        return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+    def _record_follow_err(self, positions: tuple[float, ...]):
+        for m, cmd in enumerate(positions):
+            fb = self._fb[m]
+            if fb is not None:
+                err = abs(cmd - fb.position)
+                if err > self._run_peak_follow_err:
+                    self._run_peak_follow_err = err
+
+    def _maybe_log_endurance_milestone(self):
+        if self._run_started_mono <= 0.0:
+            return
+        now = time.monotonic()
+        if (
+            now - self._last_milestone_mono >= ENDURANCE_LOG_INTERVAL_S
+            or (self._run_cycles > 0 and self._run_cycles - self._last_milestone_cycles >= ENDURANCE_LOG_CYCLES)
+        ):
+            self._last_milestone_mono = now
+            self._last_milestone_cycles = self._run_cycles
+            logger.info(
+                "Juxie endurance: elapsed=%s cycles=%d peak_err=%.2f° peak_temp=%.1f°C stale=%d faults=%d log_err=%d",
+                self._format_elapsed(now - self._run_started_mono),
+                self._run_cycles,
+                self._run_peak_follow_err,
+                self._run_peak_temp,
+                self._run_stale_events,
+                self._run_fault_events,
+                self._wave_log_errors,
+            )
+
+    def _probe_sync_if_due(self):
+        now = time.monotonic()
+        if now - self._last_probe_ts >= 0.1:
+            self._last_probe_ts = now
+            self._send_sync()
+
+    def _check_feedback_health(self, count: int) -> str:
+        worst = "ok"
+        for m in range(count):
+            fb = self._fb[m]
+            if fb is None:
+                return "lost"
+            age = self._feedback_age(m)
+            if age >= FEEDBACK_LOST_S:
+                return "lost"
+            if age >= FEEDBACK_STALE_S:
+                worst = "stale"
+            elif age >= FEEDBACK_PROBE_S and worst == "ok":
+                self._probe_sync_if_due()
+        if worst == "stale":
+            self._probe_sync_if_due()
+        return worst
+
+    def _step_toward_safe(
+        self,
+        current: tuple[float, ...],
+        targets: tuple[float, ...],
+        step: float,
+    ) -> tuple[float, ...]:
+        max_err = self._follow_err_spin.value()
+        pos_max = self._pos_max_spin.value()
+        result = []
+        for m, (pos, goal) in enumerate(zip(current, targets)):
+            cand = goal if abs(goal - pos) <= step else pos + math.copysign(step, goal - pos)
+            fb = self._fb[m]
+            if fb is not None:
+                cand = max(fb.position - max_err, min(fb.position + max_err, cand))
+            cand = max(-pos_max, min(pos_max, cand))
+            result.append(cand)
+        return tuple(result)
+
+    def _sync_slider_to_position(self, pos_deg: float, *, notify: bool = False):
+        low, high = self._target_limits()
+        clamped = max(low, min(high, float(pos_deg)))
+        slider_val = round(clamped * 10)
+        prev = self._target_primary()
+        with QSignalBlocker(self._pos_slider):
+            self._pos_slider.setValue(slider_val)
+        self._cfg.set("target_pos", slider_val)
+        self._update_pos_label()
+        if notify and abs(prev - clamped) > 0.5:
+            self._ctx.status_message(
+                _("Juxie.TargetSynced").format(pos=clamped), 3500)
+
+    def _on_sync_target_pos(self):
+        if not self._ctx.is_connected():
+            self._ctx.status_message(_("Juxie.Err.NotConnected"))
+            return
+        self._sync_target_pending = True
+        self._single_sync_pending = False
+        self._sync_target_after = time.time()
+        if self._send_sync():
+            self._sync_target_timer.start(MIT_READ_MS)
+            self._ctx.status_message(_("Juxie.MitReading"), MIT_READ_MS)
+
+    def _on_single_sync_pos(self):
+        if not self._ctx.is_connected():
+            self._ctx.status_message(_("Juxie.Err.NotConnected"))
+            return
+        self._single_sync_pending = True
+        self._sync_target_pending = False
+        self._sync_target_after = time.time()
+        if self._send_sync():
+            self._sync_target_timer.start(MIT_READ_MS)
+            self._ctx.status_message(_("Juxie.MitReading"), MIT_READ_MS)
+
+    def _on_sync_target_timeout(self):
+        self._sync_target_pending = False
+        self._single_sync_pending = False
+        self._ctx.status_message(_("Juxie.MitReadTimeout"), 4000)
 
     def _update_mit_timer(self):
         if (self._mit_cont_chk.isChecked() and self._ctx.is_connected()
                 and self._ctx.is_fd_mode() and not self._mit_timer.isActive()
                 and not self._mit_read_timer.isActive()):
-            self._start_mit()
+            self._start_mit(sync_slider=True)
 
-    def _start_mit(self, target: float | None = None):
+    def _start_mit(self, target: float | None = None, *, sync_slider: bool = False):
         self._stop_mit()
         ids = self._motor_ids()
         if len({P.build_mit_single_canid(d) for d in ids}) != len(ids):
             self._ctx.status_message(_("Juxie.MitAddressConflict"), 4000)
             return
         self._mit_target = target
+        self._mit_sync_slider = bool(sync_slider)
         # Worker 给 RX 帧标记主机接收时间，避免误用请求前已排队的反馈。
         self._mit_read_after = time.time()
         if self._send_sync():
@@ -1393,11 +1878,57 @@ class JuxieMotorPanel(QWidget):
         self._mit_read_timer.stop()
         self._mit_timer.stop()
         self._mit_target = None
+        self._mit_sync_slider = False
+        self._mit_stale_active = False
+        self._mit_paused = False
         self._mit_positions = ()
+        if self._wave_phase != "paused":
+            self._resume_probe_timer.stop()
+        self._cancel_cyclic_slots()
+
+    def _pause_mit(self):
+        self._mit_read_timer.stop()
+        self._mit_timer.stop()
+        self._mit_target = None
+        self._mit_sync_slider = False
+        self._mit_stale_active = False
+        self._mit_positions = ()
+        self._cancel_cyclic_slots()
+        self._mit_paused = True
+        self._mit_read_after = time.time()
+        if self._ctx.is_connected() and self._ctx.is_fd_mode():
+            self._send_sync()
+            self._resume_probe_timer.start()
+        self._ctx.status_message(_("Juxie.MitPaused"), 5000)
+
+    def _try_resume_mit(self):
+        if not self._mit_paused or not self._mit_cont_chk.isChecked():
+            return
+        if not self._ctx.is_connected() or not self._ctx.is_fd_mode():
+            return
+        positions = self._feedback_positions(self._mit_read_after)
+        if not positions:
+            return
+        if any(abs(pos) > self._pos_max_spin.value() for pos in positions):
+            with QSignalBlocker(self._mit_cont_chk):
+                self._mit_cont_chk.setChecked(False)
+            self._stop_mit()
+            self._ctx.status_message(_("Juxie.MitPositionOutOfRange"), 4000)
+            return
+        if not self._check_resume_safety():
+            return
+        self._mit_paused = False
+        if self._wave_phase != "paused":
+            self._resume_probe_timer.stop()
+        self._sync_slider_to_position(positions[0], notify=True)
+        self._mit_positions = positions
+        self._send_mit_positions(positions)
+        self._mit_timer.start()
+        self._ctx.status_message(_("Juxie.MitResumed"), 4000)
 
     def _restart_mit_if_active(self):
         if self._mit_timer.isActive() or self._mit_read_timer.isActive():
-            self._start_mit(self._mit_target)
+            self._start_mit(self._mit_target, sync_slider=self._mit_sync_slider)
 
     def _on_mit_read_timeout(self):
         self._stop_mit()
@@ -1412,6 +1943,9 @@ class JuxieMotorPanel(QWidget):
             self._ctx.status_message(_("Juxie.MitPositionOutOfRange"), 4000)
             return
         self._mit_read_timer.stop()
+        if self._mit_sync_slider:
+            self._sync_slider_to_position(positions[0], notify=True)
+            self._mit_sync_slider = False
         self._mit_positions = positions
         self._send_mit_positions(positions)
         self._mit_timer.start()
@@ -1420,27 +1954,65 @@ class JuxieMotorPanel(QWidget):
         if not self._ctx.is_connected() or not self._ctx.is_fd_mode():
             self._stop_mit()
             return
+        count = len(self._motor_ids())
+        health = self._check_feedback_health(count)
+        if health == "lost":
+            if self._mit_cont_chk.isChecked() and self._mit_target is None:
+                self._pause_mit()
+                return
+            with QSignalBlocker(self._mit_cont_chk):
+                self._mit_cont_chk.setChecked(False)
+            self._stop_mit()
+            self._ctx.status_message(_("Juxie.FeedbackLostStop"), 4000)
+            return
+        if health == "stale":
+            if not self._mit_stale_active:
+                self._mit_stale_active = True
+                self._run_stale_events += 1
+            self._mit_positions = self._step_toward_safe(
+                self._mit_positions, self._mit_positions, 0.0)
+            self._send_mit_positions(
+                self._mit_positions, cyclic=True, interval_ms=self._mit_timer.interval()
+            )
+            self._ctx.status_message(_("Juxie.FeedbackStaleHold"), 1500)
+            return
+        self._mit_stale_active = False
         target = self._target_primary() if self._mit_target is None else self._mit_target
         low, high = self._target_limits()
         targets = self._mirrored_positions(max(low, min(high, target)))
         step = self._slew_spin.value() * self._mit_timer.interval() / 1000.0
-        self._mit_positions = tuple(
-            goal if abs(goal - pos) <= step else pos + math.copysign(step, goal - pos)
-            for pos, goal in zip(self._mit_positions, targets))
-        self._send_mit_positions(self._mit_positions)
-        if self._mit_target is not None and self._mit_positions == targets:
+        self._mit_positions = self._step_toward_safe(self._mit_positions, targets, step)
+        self._record_follow_err(self._mit_positions)
+        arrived = self._mit_target is not None and all(
+            abs(p - g) <= 1e-6 for p, g in zip(self._mit_positions, targets)
+        )
+        self._send_mit_positions(
+            self._mit_positions, cyclic=not arrived, interval_ms=self._mit_timer.interval()
+        )
+        if arrived:
             self._mit_timer.stop()
             self._mit_target = None
+            self._mit_positions = ()
+            self._cancel_cyclic_slots()
 
     def _mirrored_positions(self, pos: float) -> tuple[float, ...]:
         return (pos, -pos) if self._mirror_chk.isChecked() else (pos,)
 
     def _send_mit_positions(self, positions: tuple[float, ...],
-                            clear_err: bool = False, neutral: bool = False):
+                            clear_err: bool = False, neutral: bool = False,
+                            cyclic: bool = False, interval_ms: int | None = None):
         for m, (dev_id, pos) in enumerate(zip(self._motor_ids(), positions)):
-            self._ctx.send_frame(self._build_mit_frame(
+            frame = self._build_mit_frame(
                 clear_err=clear_err, pos_deg=pos, dev_id=dev_id,
-                mirror=(m == 1), update_label=(m == 0), neutral=neutral))
+                mirror=(m == 1), update_label=(m == 0), neutral=neutral)
+            if cyclic:
+                self._send_cyclic_frame(
+                    frame,
+                    slot_key=("juxie_mit", dev_id),
+                    interval_ms=interval_ms or self._mit_timer.interval(),
+                )
+            else:
+                self._ctx.send_frame(frame)
 
     # ── 周期往复（参考 E1_Hand_G474 host: _wave_pos）──
     def _on_wave_limits_changed(self):
@@ -1468,14 +2040,39 @@ class JuxieMotorPanel(QWidget):
         period = self._wave_period_spin.value()
         hi = self._wave_hold_hi_spin.value()
         lo = self._wave_hold_lo_spin.value()
-        key = "Juxie.WaveIdle"
-        if self._wave_on:
-            key = "Juxie.WaveRandRunning" if self._wave_rand else "Juxie.WaveRunning"
-        self._wave_info.setText(_(key).format(
-            start=start, end=end, period=period, hi=hi, lo=lo,
-            total=period + hi + lo))
+        if self._wave_phase == "paused":
+            key = "Juxie.WavePaused" if self._ctx.is_connected() else "Juxie.WavePausedUsb"
+            self._wave_info.setText(_(key))
+            style.set_text_color(self._wave_info, style.LOAD_MID, 'font-weight: 600;')
+        elif self._wave_phase == "reading":
+            self._wave_info.setText(_("Juxie.WaveReading"))
+            style.set_text_color(self._wave_info, style.FG_DIM)
+        elif self._wave_phase == "approach":
+            self._wave_info.setText(_("Juxie.WaveApproaching").format(start=start))
+            style.set_text_color(self._wave_info, style.FG_DIM)
+        elif self._wave_phase == "returning":
+            self._wave_info.setText(_("Juxie.WaveReturning").format(start=start))
+            style.set_text_color(self._wave_info, style.FG_DIM)
+        else:
+            key = "Juxie.WaveIdle"
+            if self._wave_on:
+                key = "Juxie.WaveRandRunning" if self._wave_rand else "Juxie.WaveRunning"
+            text = _(key).format(
+                start=start, end=end, period=period, hi=hi, lo=lo,
+                total=period + hi + lo)
+            if self._wave_phase == "running" and self._run_started_mono > 0.0:
+                stats = _("Juxie.WaveStats").format(
+                    elapsed=self._format_elapsed(time.monotonic() - self._run_started_mono),
+                    cycles=self._run_cycles,
+                    peak_err=self._run_peak_follow_err,
+                    peak_temp=self._run_peak_temp,
+                )
+                text = f"{text}  |  {stats}"
+            self._wave_info.setText(text)
+            style.set_text_color(self._wave_info, style.FG_DIM)
         self._wave_cur_label.setText(
-            _("Juxie.WaveCurAmp").format(amp=end) if self._wave_rand else "")
+            _("Juxie.WaveCurAmp").format(amp=end)
+            if (self._wave_on and self._wave_rand) else "")
 
     def _wave_upper_deg(self) -> float:
         high = self._wave_amp_spin.value()
@@ -1541,43 +2138,260 @@ class JuxieMotorPanel(QWidget):
         if not self._ctx.is_fd_mode():
             self._ctx.status_message(_("Juxie.Err.NeedFd"))
             return
+        ids = self._motor_ids()
+        if len({P.build_mit_single_canid(d) for d in ids}) != len(ids):
+            self._ctx.status_message(_("Juxie.MitAddressConflict"), 4000)
+            return
         if self._wave_on:
             self._stop_wave(return_to_lower=False)
-        # 与连续 MIT 互斥
+        # 与连续 MIT / CSP 互斥
         self._mit_cont_chk.setChecked(False)
         self._stop_mit()
+        self._stop_single_csp()
         self._wave_rand = bool(randomize)
         self._wave_cur_idx = -1
         self._wave_fraction = 1.0
         self._wave_on = True
-        self._wave_t0 = time.monotonic()
-        self._open_wave_log()
+        self._wave_phase = "reading"
+        self._wave_stale_since = None
+        self._wave_read_after = time.time()
+        self._update_wave_buttons()
+        self._update_wave_info()
+        if self._send_sync():
+            self._wave_read_timer.start(MIT_READ_MS)
+            self._ctx.status_message(_("Juxie.WaveReading"), MIT_READ_MS)
+
+    def _on_wave_read_timeout(self):
+        self._stop_wave(return_to_lower=False)
+        self._ctx.status_message(_("Juxie.MitReadTimeout"), 4000)
+
+    def _try_begin_wave(self):
+        positions = self._feedback_positions(self._wave_read_after)
+        if not positions:
+            return
+        if any(abs(pos) > self._pos_max_spin.value() for pos in positions):
+            self._stop_wave(return_to_lower=False)
+            self._ctx.status_message(_("Juxie.MitPositionOutOfRange"), 4000)
+            return
+        self._wave_read_timer.stop()
+        self._mit_positions = positions
+        self._send_mit_positions(positions)
+        self._wave_phase = "approach"
+        self._wave_timer.setInterval(int(self._wave_iv_spin.value()))
+        self._wave_timer.start()
+        self._update_wave_info()
+
+    def _finish_wave_stop(self):
+        if self._run_started_mono > 0.0:
+            logger.info(
+                "Juxie endurance ended: elapsed=%s cycles=%d peak_err=%.2f° peak_temp=%.1f°C stale=%d faults=%d log_err=%d",
+                self._format_elapsed(time.monotonic() - self._run_started_mono),
+                self._run_cycles,
+                self._run_peak_follow_err,
+                self._run_peak_temp,
+                self._run_stale_events,
+                self._run_fault_events,
+                self._wave_log_errors,
+            )
+            self._run_started_mono = 0.0
+        self._wave_read_timer.stop()
+        self._wave_timer.stop()
+        self._wave_on = False
+        self._wave_rand = False
+        self._wave_phase = "idle"
+        self._wave_resume_phase = "approach"
+        self._run_cycles_base = 0
+        self._wave_stale_since = None
+        self._wave_cur_idx = -1
+        self._mit_positions = ()
+        if not self._mit_paused:
+            self._resume_probe_timer.stop()
+        self._cancel_cyclic_slots()
+        self._update_wave_buttons()
+        self._update_wave_info()
+
+    def _pause_wave(self, *, usb_disconnected: bool = False):
+        self._wave_read_timer.stop()
+        self._wave_timer.stop()
+        self._cancel_cyclic_slots()
+        if self._wave_phase == "paused":
+            if usb_disconnected:
+                self._resume_probe_timer.stop()
+            self._update_wave_buttons()
+            self._update_wave_info()
+            return
+        self._wave_resume_phase = "returning" if self._wave_phase == "returning" else "approach"
+        self._run_cycles_base = self._run_cycles
+        self._wave_on = True
+        self._wave_phase = "paused"
+        self._wave_stale_since = None
+        self._mit_positions = ()
+        self._wave_read_after = time.time()
+        if not usb_disconnected and self._ctx.is_connected() and self._ctx.is_fd_mode():
+            self._send_sync()
+            self._resume_probe_timer.start()
+            self._ctx.status_message(_("Juxie.WavePaused"), 5000)
+        else:
+            self._resume_probe_timer.stop()
+            self._ctx.status_message(_("Juxie.WavePausedUsb"), 5000)
+        self._update_wave_buttons()
+        self._update_wave_info()
+
+    def _try_resume_wave(self):
+        if self._wave_phase != "paused":
+            return
+        if not self._ctx.is_connected() or not self._ctx.is_fd_mode():
+            return
+        positions = self._feedback_positions(self._wave_read_after)
+        if not positions:
+            return
+        if any(abs(pos) > self._pos_max_spin.value() for pos in positions):
+            self._finish_wave_stop()
+            self._ctx.status_message(_("Juxie.MitPositionOutOfRange"), 4000)
+            return
+        if not self._check_resume_safety():
+            return
+        if not self._mit_paused:
+            self._resume_probe_timer.stop()
+        self._mit_positions = positions
+        self._send_mit_positions(positions)
+        self._wave_phase = self._wave_resume_phase
+        self._wave_stale_since = None
         self._wave_timer.setInterval(int(self._wave_iv_spin.value()))
         self._wave_timer.start()
         self._update_wave_buttons()
         self._update_wave_info()
+        self._ctx.status_message(_("Juxie.WaveResumed"), 4000)
 
     def _stop_wave(self, return_to_lower: bool = True):
-        was_on = self._wave_on
-        self._wave_on = False
+        if (
+            not return_to_lower
+            or self._wave_phase in ("idle", "reading", "returning", "paused")
+            or not (self._ctx.is_connected() and self._ctx.is_fd_mode())
+            or not self._mit_positions
+        ):
+            self._finish_wave_stop()
+            return
+        low_targets = self._mirrored_positions(self._wave_min_spin.value())
+        step = self._slew_spin.value() * self._wave_timer.interval() / 1000.0
+        max_err = self._follow_err_spin.value()
+        close_cmd = all(abs(p - g) <= step for p, g in zip(self._mit_positions, low_targets))
+        close_fb = all(
+            self._fb[m] is None or abs(self._fb[m].position - g) <= max_err
+            for m, g in enumerate(low_targets)
+        )
+        if close_cmd and close_fb:
+            self._send_mit_positions(low_targets)
+            self._finish_wave_stop()
+            return
+        self._wave_phase = "returning"
         self._wave_rand = False
-        self._wave_cur_idx = -1
-        self._wave_timer.stop()
         self._update_wave_buttons()
         self._update_wave_info()
-        if return_to_lower and was_on and self._ctx.is_connected() and self._ctx.is_fd_mode():
-            self._mit_positions = self._mirrored_positions(self._wave_min_spin.value())
-            self._send_mit_positions(self._mit_positions)
 
     def _on_wave_tick(self):
-        if not self._ctx.is_connected() or not self._ctx.is_fd_mode():
+        if not self._ctx.is_connected():
+            self._pause_wave(usb_disconnected=True)
+            return
+        if not self._ctx.is_fd_mode():
             self._stop_wave(return_to_lower=False)
             return
+        count = len(self._motor_ids())
+        health = self._check_feedback_health(count)
+        if health == "lost":
+            self._pause_wave(usb_disconnected=False)
+            return
+        if health == "stale":
+            if self._wave_stale_since is None:
+                self._wave_stale_since = time.monotonic()
+                self._run_stale_events += 1
+            self._mit_positions = self._step_toward_safe(
+                self._mit_positions, self._mit_positions, 0.0)
+            self._send_mit_positions(
+                self._mit_positions, cyclic=True, interval_ms=self._wave_timer.interval()
+            )
+            self._ctx.status_message(_("Juxie.FeedbackStaleHold"), 1500)
+            return
+        max_err = self._follow_err_spin.value()
+        if self._wave_stale_since is not None:
+            if self._wave_phase == "running":
+                self._wave_t0 += time.monotonic() - self._wave_stale_since
+            # Re-anchor command to live feedback if motor drifted during outage
+            if any(
+                self._fb[m] is not None and abs(self._fb[m].position - cmd) > max_err
+                for m, cmd in enumerate(self._mit_positions)
+            ):
+                self._mit_positions = tuple(
+                    self._fb[m].position if self._fb[m] is not None else cmd
+                    for m, cmd in enumerate(self._mit_positions)
+                )
+            self._wave_stale_since = None
+
+        step = self._slew_spin.value() * self._wave_timer.interval() / 1000.0
+        low_targets = self._mirrored_positions(self._wave_min_spin.value())
+
+        if self._wave_phase == "approach":
+            self._mit_positions = self._step_toward_safe(
+                self._mit_positions, low_targets, step)
+            self._record_follow_err(self._mit_positions)
+            self._send_mit_positions(
+                self._mit_positions, cyclic=True, interval_ms=self._wave_timer.interval()
+            )
+            if (
+                all(abs(p - g) <= 0.05 for p, g in zip(self._mit_positions, low_targets))
+                and all(
+                    self._fb[m] is not None and abs(self._fb[m].position - g) <= max_err
+                    for m, g in enumerate(low_targets)
+                )
+            ):
+                self._wave_phase = "running"
+                self._wave_t0 = time.monotonic()
+                self._wave_cur_idx = -1
+                self._wave_fraction = 1.0
+                if self._run_started_mono <= 0.0:
+                    self._reset_endurance_metrics()
+                    self._open_wave_log()
+                self._update_wave_info()
+            return
+
+        if self._wave_phase == "returning":
+            self._mit_positions = self._step_toward_safe(
+                self._mit_positions, low_targets, step)
+            self._record_follow_err(self._mit_positions)
+            arrived = all(abs(p - g) <= 0.05 for p, g in zip(self._mit_positions, low_targets))
+            self._send_mit_positions(
+                self._mit_positions, cyclic=not arrived, interval_ms=self._wave_timer.interval()
+            )
+            if arrived:
+                self._finish_wave_stop()
+            return
+
         t = time.monotonic() - self._wave_t0
+        cycle = max(1e-6, self._wave_period_spin.value()
+                    + self._wave_hold_hi_spin.value()
+                    + self._wave_hold_lo_spin.value())
+        new_cycles = self._run_cycles_base + int(t // cycle)
+        if new_cycles != self._run_cycles:
+            self._run_cycles = new_cycles
+            self._update_wave_info()
+            self._maybe_log_endurance_milestone()
         self._wave_update_cycle(t)
-        pos = self._wave_pos(t)
-        self._mit_positions = self._mirrored_positions(pos)
-        self._send_mit_positions(self._mit_positions)
+        desired = self._mirrored_positions(self._wave_pos(t))
+        if any(abs(d - p) > max_err for d, p in zip(desired, self._mit_positions)):
+            self._mit_positions = self._step_toward_safe(self._mit_positions, desired, step)
+        else:
+            pos_max = self._pos_max_spin.value()
+            clamped = []
+            for m, d in enumerate(desired):
+                fb = self._fb[m]
+                if fb is not None:
+                    d = max(fb.position - max_err, min(fb.position + max_err, d))
+                clamped.append(max(-pos_max, min(pos_max, d)))
+            self._mit_positions = tuple(clamped)
+        self._record_follow_err(self._mit_positions)
+        self._send_mit_positions(
+            self._mit_positions, cyclic=True, interval_ms=self._wave_timer.interval()
+        )
         self._maybe_log_hold_mid(t)
 
     # ── 上限保持中点记录（每个周期一行）──
@@ -1587,10 +2401,14 @@ class JuxieMotorPanel(QWidget):
 
     def _update_wave_log_info(self):
         if self._wave_log_file:
-            self._wave_log_path_label.setText(
+            text = (
                 f"{_('Juxie.WaveLogFile')}: "
                 f"{os.path.basename(self._wave_log_file)}  "
-                f"({self._wave_log_rows})")
+                f"({self._wave_log_rows})"
+            )
+            if self._wave_log_errors:
+                text = f"{text} · {_('Juxie.WaveLogErr').format(n=self._wave_log_errors)}"
+            self._wave_log_path_label.setText(text)
         else:
             self._wave_log_path_label.setText(_("Juxie.WaveLogNone"))
 
@@ -1604,6 +2422,7 @@ class JuxieMotorPanel(QWidget):
     def _open_wave_log(self):
         """开始往复时新建 CSV；未勾选记录则关闭记录。"""
         self._wave_log_rows = 0
+        self._wave_log_errors = 0
         self._wave_last_cycle = -1
         self._wave_log_file = None
         if not self._wave_log_chk.isChecked():
@@ -1632,7 +2451,7 @@ class JuxieMotorPanel(QWidget):
         hi = self._wave_hold_hi_spin.value()
         lo = self._wave_hold_lo_spin.value()
         cycle = t_move + hi + lo
-        idx = int(t // cycle)
+        idx = self._run_cycles_base + int(t // cycle)
         if t % cycle >= t_move * 0.5 + hi * 0.5 and idx != self._wave_last_cycle:
             self._wave_last_cycle = idx
             self._write_wave_row(idx + 1, t)
@@ -1656,7 +2475,9 @@ class JuxieMotorPanel(QWidget):
                       encoding="utf-8-sig") as fh:
                 csv.writer(fh).writerow(row)
         except OSError as exc:
+            self._wave_log_errors += 1
             logger.warning("写入往复记录失败: %s", exc)
+            self._update_wave_log_info()
             return
         self._wave_log_rows += 1
         self._update_wave_log_info()
@@ -1786,12 +2607,11 @@ class JuxieMotorPanel(QWidget):
                 _("Juxie.ClearFailed").format(code=f"0x{fb.error_code:04X}"), 5000)
 
     def _send_clear_frame(self, clear_err: bool = False):
-        positions = self._mit_positions or self._feedback_positions(
-            time.time() - MIT_READ_MS / 1000.0)
+        positions = self._feedback_positions(time.time() - FEEDBACK_STALE_S)
         if positions and all(abs(pos) <= self._pos_max_spin.value() for pos in positions):
             self._send_mit_positions(positions, clear_err=clear_err)
         else:
-            # 缺少可用位置时，清错帧将增益和前馈置零。
+            # 缺少实时反馈位置时，清错帧将增益和前馈置零，避免按过期位置发大扭矩。
             self._send_mit_positions(self._mirrored_positions(0.0),
                                      clear_err=clear_err, neutral=True)
 
@@ -1891,7 +2711,12 @@ class JuxieMotorPanel(QWidget):
                 continue
             self._fb[m] = fb
             self._last_rx[m] = f.timestamp
+            self._last_rx_mono[m] = time.monotonic()
+            self._last_rx_wall_at_mono[m] = f.timestamp
+            if fb.temperature > self._run_peak_temp:
+                self._run_peak_temp = fb.temperature
             self._update_feedback_display(m)
+            self._check_motor_safety(m, fb)
             if (self._sdo_expect_mode
                     and fb.mode_feedback == SDO_MODE_FEEDBACK.get(
                         self._sdo_expect_mode)):
@@ -1901,8 +2726,32 @@ class JuxieMotorPanel(QWidget):
                 self._clear_watch_timer.stop()
                 self._ctx.status_message(_("Juxie.ClearOk"), 4000)
 
+        if (self._sync_target_pending or self._single_sync_pending) and self._fb[0] is not None:
+            if self._last_rx[0] >= self._sync_target_after:
+                self._sync_target_timer.stop()
+                pos = self._fb[0].position
+                if self._sync_target_pending:
+                    self._sync_target_pending = False
+                    self._sync_slider_to_position(pos, notify=True)
+                if self._single_sync_pending:
+                    self._single_sync_pending = False
+                    lo = self._single_target.minimum()
+                    hi = self._single_target.maximum()
+                    clamped = max(lo, min(hi, pos))
+                    self._single_target.setValue(clamped)
+                    self._ctx.status_message(
+                        _("Juxie.TargetSynced").format(pos=clamped), 3500)
+
         if self._mit_read_timer.isActive():
             self._try_begin_mit_ramp()
+        if self._mit_paused:
+            self._try_resume_mit()
+        if self._wave_phase == "reading":
+            self._try_begin_wave()
+        if self._wave_phase == "paused":
+            self._try_resume_wave()
+        if self._single_csp_read_timer.isActive():
+            self._try_begin_single_csp()
 
     def _feedback_positions(self, received_after: float) -> tuple[float, ...]:
         positions = []
@@ -1933,6 +2782,14 @@ class JuxieMotorPanel(QWidget):
         else:
             style.set_text_color(labels["error_code"], style.LOAD_LOW, 'font-weight: 600;')
 
+        limit = self._overtemp_spin.value() if hasattr(self, "_overtemp_spin") else 0.0
+        if limit > 0 and fb.temperature >= limit:
+            style.set_text_color(labels["temperature"], style.LOAD_HIGH, 'font-weight: 600;')
+        elif limit > 0 and fb.temperature >= limit - 10.0:
+            style.set_text_color(labels["temperature"], style.LOAD_MID, 'font-weight: 600;')
+        else:
+            style.set_text_color(labels["temperature"], style.LOAD_LOW, 'font-weight: 600;')
+
         status_parts = []
         status_parts.append(_("Juxie.Status.Enabled") if fb.enabled else _("Juxie.Status.Disabled"))
         status_parts.append(_("Juxie.Status.BrakeOff") if fb.brake_released else _("Juxie.Status.BrakeOn"))
@@ -1940,7 +2797,7 @@ class JuxieMotorPanel(QWidget):
         status_parts.append(_("Juxie.Status.InPosition") if fb.position_reached else _("Juxie.Status.Running"))
         self._fb_status[m].setText("  |  ".join(status_parts))
 
-        age = max(0.0, time.time() - self._last_rx[m])
+        age = self._feedback_age(m)
         if age < 2.0:
             self._fb_update[m].setText(f"{_('Juxie.LastUpdate')}: {age:.1f}s")
             style.set_text_color(self._fb_update[m], style.LOAD_LOW)
@@ -1967,39 +2824,74 @@ class JuxieMotorPanel(QWidget):
         self._update_req_timer()
         self._update_mit_timer()
         self._update_clear_timer()
+        if self._ctx.is_connected():
+            self._fb_age_timer.start()
 
     def on_deactivating(self):
+        self._fb_age_timer.stop()
+        self._resume_probe_timer.stop()
+        self._mit_paused = False
         self._req_timer.stop()
         self._stop_mit()
+        self._stop_single_csp()
+        self._sync_target_pending = False
+        self._single_sync_pending = False
+        self._sync_target_timer.stop()
+        self._wave_read_timer.stop()
         self._wave_timer.stop()
         self._wave_on = False
+        self._wave_phase = "idle"
+        self._wave_resume_phase = "approach"
+        self._run_cycles_base = 0
+        self._wave_stale_since = None
         self._sdo_timer.stop()
         self._sdo_read_timer.stop()
         self._sdo_expect_mode = 0
         self._sdo_retry_args = None
         self._sdo_queue = []
         self._stop_clear()
+        self._cancel_cyclic_slots()
 
     def on_connect(self):
         self._stop_mit()
+        self._stop_single_csp()
         self._clear_feedback_display()
         self._update_req_timer()
         self._update_mit_timer()
         self._update_clear_timer()
+        self._fb_age_timer.start()
+        if self._wave_on and self._wave_phase == "paused":
+            if self._ctx.is_fd_mode():
+                self._wave_read_after = time.time()
+                self._send_sync()
+                self._resume_probe_timer.start()
+                self._update_wave_info()
+            else:
+                self._ctx.status_message(_("Juxie.Err.NeedFd"), 4000)
 
     def on_disconnect(self):
+        self._fb_age_timer.stop()
+        self._resume_probe_timer.stop()
         with QSignalBlocker(self._mit_cont_chk), QSignalBlocker(self._auto_clear_chk):
             self._mit_cont_chk.setChecked(False)
             self._auto_clear_chk.setChecked(False)
         self._req_timer.stop()
         self._stop_mit()
+        self._stop_single_csp()
+        self._sync_target_pending = False
+        self._single_sync_pending = False
+        self._sync_target_timer.stop()
         self._sdo_timer.stop()
         self._sdo_read_timer.stop()
         self._sdo_expect_mode = 0
         self._sdo_retry_args = None
         self._sdo_queue = []
-        self._stop_wave(return_to_lower=False)
+        if self._wave_on and self._wave_phase in ("approach", "running", "returning", "paused"):
+            self._pause_wave(usb_disconnected=True)
+        else:
+            self._stop_wave(return_to_lower=False)
         self._stop_clear()
+        self._cancel_cyclic_slots()
         self._clear_feedback_display()
         for up in self._fb_update:
             up.setText(_("Juxie.Offline"))
@@ -2008,6 +2900,9 @@ class JuxieMotorPanel(QWidget):
     def _clear_feedback_display(self):
         self._fb = [None, None]
         self._last_rx = [0.0, 0.0]
+        self._last_rx_mono = [0.0, 0.0]
+        self._last_rx_wall_at_mono = [0.0, 0.0]
+        self._motor_fault_since = [None, None]
         for m in (0, 1):
             for key in self._fb_labels[m]:
                 lbl = self._fb_labels[m][key]
@@ -2057,6 +2952,12 @@ class JuxieMotorPanel(QWidget):
         self._mit_int_label.setText(_("Juxie.MitInterval"))
         self._slew_label.setText(_("Juxie.SlewRate"))
         self._slew_spin.setToolTip(_("Juxie.SlewTip"))
+        self._follow_err_label.setText(_("Juxie.MaxFollowErr"))
+        self._follow_err_spin.setToolTip(_("Juxie.MaxFollowErrTip"))
+        self._overtemp_label.setText(_("Juxie.OvertempLimit"))
+        self._overtemp_spin.setToolTip(_("Juxie.OvertempTip"))
+        self._sync_pos_btn.setText(_("Juxie.SyncTarget"))
+        self._sync_pos_btn.setToolTip(_("Juxie.SyncTargetTip"))
         self._auto_clear_chk.setText(_("Juxie.AutoClear"))
         self._auto_clear_label.setText(_("Juxie.ClearInterval"))
         self._wave_min_label.setText(_("Juxie.WaveMin"))

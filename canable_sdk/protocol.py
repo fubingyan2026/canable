@@ -35,6 +35,7 @@ from .constants import (
 from .frame import CANFrame
 
 logger = logging.getLogger("canable_sdk.protocol")
+STALE_TX_MARKER_AGE_S = 2.0  # 4× firmware's 500 ms CAN_TX_TIMEOUT
 
 _MESSAGE_LENGTHS = {
     MSG_RxFrame: (7, 71), MSG_TxFrame: (8, 72), MSG_TxEcho: (3, 3),
@@ -79,6 +80,7 @@ class _ElmueProtocol:
         self._buffer = bytearray()
         self._has_timestamp = False
         self._tx_frames: dict = {}
+        self._tx_times: dict[int, float] = {}
         self._tx_lock = threading.Lock()
         self._next_marker = 0
         self._pending_frames = deque()
@@ -93,22 +95,48 @@ class _ElmueProtocol:
             if marker in self._tx_frames:
                 raise RuntimeError("TX marker is still awaiting an echo")
             self._tx_frames[marker] = snapshot
+            self._tx_times[marker] = time.monotonic()
+
+    def _prune_stale_locked(self, now: float, max_age_s: float) -> int:
+        stale = [m for m in self._tx_frames if now - self._tx_times.get(m, now) >= max_age_s]
+        for m in stale:
+            self._tx_frames.pop(m, None)
+            self._tx_times.pop(m, None)
+        if stale:
+            logger.info("reclaimed %d stale TX echo marker(s)", len(stale))
+        return len(stale)
+
+    def prune_stale_tx_frames(self, max_age_s: float = STALE_TX_MARKER_AGE_S) -> int:
+        """Reclaim TX markers older than max_age_s whose echoes were never returned."""
+        with self._tx_lock:
+            return self._prune_stale_locked(time.monotonic(), max_age_s)
 
     def reserve_tx_frame(self, frame: CANFrame) -> int:
         snapshot = replace(frame, data=frame.tx_payload())
         with self._tx_lock:
+            now = time.monotonic()
+            if len(self._tx_frames) >= 128:
+                self._prune_stale_locked(now, STALE_TX_MARKER_AGE_S)
             for _ in range(255):
                 self._next_marker = self._next_marker % 255 + 1
                 if self._next_marker not in self._tx_frames:
                     self._tx_frames[self._next_marker] = snapshot
+                    self._tx_times[self._next_marker] = now
                     return self._next_marker
         raise TxEchoExhaustedError(
             "all TX markers are awaiting echoes; receive frames or recover CAN")
 
+    def clear_tx_frames(self) -> int:
+        """Drop all awaiting TX echo markers and return how many were cleared."""
+        with self._tx_lock:
+            count = len(self._tx_frames)
+            self._tx_frames.clear()
+            self._tx_times.clear()
+            return count
+
     def clear(self):
         self.reset_rx()
-        with self._tx_lock:
-            self._tx_frames.clear()
+        self.clear_tx_frames()
 
     def reset_rx(self):
         """Discard an interrupted RX stream without reusing in-flight markers."""
@@ -167,6 +195,8 @@ class _ElmueProtocol:
             return CANFrame.from_elmue_rx(msg, self._has_timestamp)
         elif msg_type == MSG_TxEcho:
             with self._tx_lock:
+                if len(msg) >= 3:
+                    self._tx_times.pop(msg[2], None)
                 return CANFrame.from_elmue_echo(msg, self._has_timestamp, self._tx_frames)
         elif msg_type == MSG_TxFrame:
             return self._parse_tx_frame(msg)
@@ -285,7 +315,7 @@ class _ElmueProtocol:
         app_flags = err_data[5] if len(err_data) > 5 else 0
         if app_flags & APP_CanTxOverflow:
             parts.append("TX-OVERFLOW")
-        if app_flags & APP_CanTxTimeout:
+        if (app_flags & APP_CanTxTimeout) and "TX-TIMEOUT" not in parts:
             parts.append("TX-TIMEOUT")
         if app_flags & APP_CanRxFail:
             parts.append("RX-FAIL")
@@ -309,6 +339,16 @@ class _ElmueProtocol:
                        if self._has_timestamp else time.time()), is_tx=False,
             _error_info=" ".join(parts),
             _rx_overflow=bool(app_flags & APP_UsbInOverflow),
+            _error_detail={
+                "err_id": err_id,
+                "bus_flags": byte1,
+                "proto_flags": byte2,
+                "location": byte3,
+                "transceiver": byte4,
+                "app_flags": app_flags,
+                "tec": tx_err,
+                "rec": rx_err,
+            },
         )
 
     def _parse_string(self, msg: bytes):

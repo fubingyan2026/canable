@@ -356,7 +356,8 @@ class ThemeTests(unittest.TestCase):
 
     def test_all_plugins_fit_default_viewport_in_both_languages_and_themes(self):
         names = {"battery_monitor", "boot_upgrade", "juxie_motor", "liangzhi_motor", "liangzhi_position",
-                 "keli_torque", "power_monitor", "torque_sensor", "fill_light", "custom_motor"}
+                 "keli_torque", "power_monitor", "torque_sensor", "fill_light", "custom_motor",
+                 "gripper_params"}
         self.assertEqual({p.name for p in self.window.plugins._plugins}, names)
         self.window.resize(1400, 850)
         panels = {name: self.activate(name) for name in names}

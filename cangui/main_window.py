@@ -8,7 +8,7 @@ import logging
 import time
 from typing import Optional
 
-from PySide6.QtCore import Qt, QTimer, QThread, Slot, QSignalBlocker, QSize
+from PySide6.QtCore import QEvent, Qt, QTimer, QThread, Slot, QSignalBlocker, QSize
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut, QIcon
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QMenu, QApplication,
                                 QLabel, QComboBox, QPushButton, QSplitter, QFrame,
@@ -90,10 +90,17 @@ class MainWindow(QMainWindow):
         self._drop_log_ts = 0.0      # 批量截断日志节流
         self._last_load = 0.0
         self._last_fps = 0
+        self._error_stats = {
+            "total": 0, "tx_fail": 0, "rx_fail": 0, "bus_err": 0,
+            "by_reason": {}, "last_error": "",
+        }
         self._noack_warning = False
         self._noack_timer = QTimer(self)
         self._noack_timer.setSingleShot(True)
         self._noack_timer.timeout.connect(self._clear_noack)
+        self._bus_error_clear_timer = QTimer(self)
+        self._bus_error_clear_timer.setSingleShot(True)
+        self._bus_error_clear_timer.timeout.connect(self._clear_bus_error_label)
         self._connected_msg = ""
         self._settings = {}
         self._active_device: Optional[dict] = None
@@ -103,10 +110,10 @@ class MainWindow(QMainWindow):
         self._data_timing = None
 
         # 批量帧刷新定时器（主线程）
-        # 100ms 间隔：稳定性优先，支持 ~5000 fps 不丢帧（受 MAX_BATCH=1000 限制）
+        # 25ms 间隔（40Hz）：降低电机闭环控制与 Trace 刷新延迟
         self._batch_timer = QTimer(self)
         self._batch_timer.timeout.connect(self._on_batch_frames)
-        self._batch_timer.start(100)
+        self._batch_timer.start(25)
 
         self.__init_ui()
         # 插件宿主：在 UI 构建完成后加载所有插件
@@ -135,11 +142,20 @@ class MainWindow(QMainWindow):
             return
         self._settings_dirty = False
         self._settings_timer.stop()
+        path = self._settings_path()
+        tmp_path = f"{path}.tmp"
         try:
-            with open(self._settings_path(), "w", encoding="utf-8") as f:
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(self._settings, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
         except Exception:
-            pass
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
 
     def _get(self, key, default=None):
         return self._settings.get(key, default)
@@ -443,6 +459,12 @@ class MainWindow(QMainWindow):
         self.status_label.setProperty("connected", False)
         sb.addWidget(self.status_label)
 
+        self.bus_error_label = QLabel("")
+        self.bus_error_label.setObjectName("busErrorLabel")
+        self.bus_error_label.setProperty("severity", "ok")
+        self.bus_error_label.hide()
+        sb.addWidget(self.bus_error_label, 1)
+
         sb.addPermanentWidget(QLabel("  "))
         self.bitrate_label = QLabel("— bps")
         sb.addPermanentWidget(self.bitrate_label)
@@ -459,6 +481,15 @@ class MainWindow(QMainWindow):
         sb.addPermanentWidget(QLabel("  |  "))
         self.count_label = QLabel(f"{_("Status.TotalFrames")}: 0")
         sb.addPermanentWidget(self.count_label)
+
+        sb.addPermanentWidget(QLabel("  |  "))
+        self.error_stat_label = QLabel("")
+        self.error_stat_label.setObjectName("errorStatLabel")
+        self.error_stat_label.setProperty("level", "none")
+        self.error_stat_label.setCursor(Qt.PointingHandCursor)
+        self.error_stat_label.installEventFilter(self)
+        sb.addPermanentWidget(self.error_stat_label)
+        self._refresh_error_stat_label()
 
     # ------------------------------------------------------------ 信号
     def _wire_signals(self):
@@ -742,8 +773,15 @@ class MainWindow(QMainWindow):
         self._worker.timing_configured.connect(self._on_timing_configured)
         self._worker.device_details.connect(self._on_device_details)
         self._worker.error.connect(self._on_error)
+        self._worker.bus_error.connect(self._on_bus_error)
         self._worker.bus_stats.connect(self._on_bus_stats)
+        self._worker.error_stats.connect(self._on_error_stats)
         self._worker.noack_warning.connect(self._on_noack_warning)
+        self._error_stats = {
+            "total": 0, "tx_fail": 0, "rx_fail": 0, "bus_err": 0,
+            "by_reason": {}, "last_error": "",
+        }
+        self._refresh_error_stat_label()
         # 同步过滤器
         self._worker.set_filters(self.filter_panel.filters)
         # 在独立线程跑 worker 的 connect() + run() 循环
@@ -774,7 +812,9 @@ class MainWindow(QMainWindow):
             worker.timing_configured.disconnect()
             worker.device_details.disconnect()
             worker.error.disconnect()
+            worker.bus_error.disconnect()
             worker.bus_stats.disconnect()
+            worker.error_stats.disconnect()
             worker.noack_warning.disconnect()
         except Exception:
             pass
@@ -839,30 +879,61 @@ class MainWindow(QMainWindow):
         if not connected:
             self._noack_timer.stop()
             self._noack_warning = False
+            self._bus_error_clear_timer.stop()
+            self._clear_bus_error_label()
             self.send_panel.pause_all_timers()
         # 通知所有 active 插件连接状态变化
         if hasattr(self, "plugins"):
             self.plugins.dispatch_state(connected, msg)
 
+    @Slot(str, str, str)
+    def _on_bus_error(self, severity: str, summary: str, detail: str):
+        if self._disconnecting:
+            return
+        if not summary:
+            self._bus_error_clear_timer.stop()
+            self._clear_bus_error_label()
+            return
+        prefix = "✓ " if severity == "ok" else "⚠ "
+        text = summary if len(summary) <= 80 else f"{summary[:77]}…"
+        self.bus_error_label.setText(f"{prefix}{text}")
+        self.bus_error_label.setToolTip(detail or summary)
+        self.bus_error_label.setProperty("severity", severity)
+        self.bus_error_label.style().unpolish(self.bus_error_label)
+        self.bus_error_label.style().polish(self.bus_error_label)
+        self.bus_error_label.show()
+        if severity == "ok":
+            self._bus_error_clear_timer.start(3000)
+        else:
+            self._bus_error_clear_timer.stop()
+
+    def _clear_bus_error_label(self):
+        if hasattr(self, "bus_error_label"):
+            self.bus_error_label.hide()
+            self.bus_error_label.clear()
+            self.bus_error_label.setToolTip("")
+
     @Slot(str)
     def _on_error(self, err: str):
         if self._disconnecting:
+            return
+        if self._connected and hasattr(self, "bus_error_label"):
+            self._on_bus_error("error", err, err)
             return
         self.status_label.setText(err)
         self.status_label.setProperty("connected", False)
         self.status_label.style().unpolish(self.status_label)
         self.status_label.style().polish(self.status_label)
-        self.count_label.setText(f"⚠ {err[:60]}")
 
     @Slot(str)
     def _on_noack_warning(self, msg: str):
         if self._disconnecting:
             return
         self._noack_warning = True
-        self.status_label.setText(f"⚠ {_('Status.NoAck')}")
-        self.status_label.setProperty("connected", False)
-        self.status_label.style().unpolish(self.status_label)
-        self.status_label.style().polish(self.status_label)
+        if hasattr(self, "bus_error_label"):
+            if not self.bus_error_label.isVisible() or self.bus_error_label.property("severity") != "error":
+                text = msg if msg else _("Status.NoAck")
+                self._on_bus_error("warning", text, _("BusErr.NoAckDetail"))
         self._noack_timer.start(1000)
 
     def _clear_noack(self):
@@ -907,6 +978,81 @@ class MainWindow(QMainWindow):
         self.load_label.style().unpolish(self.load_label)
         self.load_label.style().polish(self.load_label)
         self.count_label.setText(f"{_("Status.TotalFrames")}: {self._frame_count}")
+
+    def eventFilter(self, obj, event):
+        if (
+            obj is getattr(self, "error_stat_label", None)
+            and event.type() == QEvent.Type.MouseButtonDblClick
+        ):
+            self._reset_error_stats()
+            return True
+        return super().eventFilter(obj, event)
+
+    @Slot(object)
+    def _on_error_stats(self, stats):
+        if self._disconnecting or not isinstance(stats, dict):
+            return
+        self._error_stats = stats
+        self._refresh_error_stat_label()
+
+    def _reset_error_stats(self):
+        if self._worker is not None:
+            self._worker.reset_error_stats()
+        self._error_stats = {
+            "total": 0, "tx_fail": 0, "rx_fail": 0, "bus_err": 0,
+            "by_reason": {}, "last_error": "",
+        }
+        self._refresh_error_stat_label()
+
+    def _refresh_error_stat_label(self):
+        if not hasattr(self, "error_stat_label"):
+            return
+        s = self._error_stats
+        total = int(s.get("total", 0))
+        tx_fail = int(s.get("tx_fail", 0))
+        rx_fail = int(s.get("rx_fail", 0))
+        bus_err = int(s.get("bus_err", 0))
+        by_reason = s.get("by_reason") or {}
+        last_error = s.get("last_error") or ""
+
+        if total <= 0:
+            self.error_stat_label.setText(f"{_('Status.Errors')}: 0")
+            level = "none"
+        else:
+            parts = []
+            if tx_fail:
+                parts.append(f"{_('Status.ErrTx')} {tx_fail}")
+            if rx_fail:
+                parts.append(f"{_('Status.ErrRx')} {rx_fail}")
+            if bus_err:
+                parts.append(f"{_('Status.ErrBus')} {bus_err}")
+            suffix = f" ({' · '.join(parts)})" if parts else ""
+            self.error_stat_label.setText(f"{_('Status.Errors')}: {total}{suffix}")
+            level = "error" if (tx_fail > 0 or rx_fail > 0) else "warn"
+
+        if self.error_stat_label.property("level") != level:
+            self.error_stat_label.setProperty("level", level)
+            self.error_stat_label.style().unpolish(self.error_stat_label)
+            self.error_stat_label.style().polish(self.error_stat_label)
+
+        lines = [
+            _("Status.ErrTipHeader"),
+            f"{_('Status.ErrTipTx')}: {tx_fail}",
+            f"{_('Status.ErrTipRx')}: {rx_fail}",
+            f"{_('Status.ErrTipBus')}: {bus_err}",
+        ]
+        if by_reason:
+            lines.append("")
+            lines.append(f"{_('Status.ErrTipBreakdown')}:")
+            top = sorted(by_reason.items(), key=lambda kv: -kv[1])[:8]
+            for reason, count in top:
+                lines.append(f"  {reason}: {count}")
+        if last_error:
+            lines.append("")
+            lines.append(f"{_('Status.ErrTipLast')}: {last_error}")
+        lines.append("")
+        lines.append(_("Status.ErrTipReset"))
+        self.error_stat_label.setToolTip("\n".join(lines))
 
 
 
@@ -954,11 +1100,13 @@ class MainWindow(QMainWindow):
             with open(path, "w", encoding="utf-8") as f:
                 for fr in self.trace_panel.view._model._rows:
                     f.write(json.dumps({
-                        "time": fr.timestamp, "ch": "TX" if fr.is_tx else "CAN1",
+                        "time": fr.timestamp,
+                        "ch": "ERR" if fr.is_error else ("TX" if fr.is_tx else "CAN1"),
                         "can_id": fr.can_id,
                         "extended": fr.extended, "rtr": fr.rtr,
                         "dlc": fr.dlc, "data": fr.data.hex(),
                         "is_tx": fr.is_tx, "is_error": fr.is_error,
+                        "error_info": fr._error_info,
                     }) + "\n")
         self.status_label.setText(f"{_('File.TraceSaved')} {path}")
 
@@ -997,7 +1145,7 @@ class MainWindow(QMainWindow):
                             rtr=d.get("rtr", False),
                             timestamp=d["time"],
                             is_tx=is_tx,
-                            _error_info="ERR" if is_err else "",
+                            _error_info=(d.get("error_info") or "ERR") if is_err else "",
                         )
                         self.trace_panel.append_frame(fr)
         except Exception as e:
@@ -1146,6 +1294,7 @@ class MainWindow(QMainWindow):
             self.load_label.setText(f"{_('Status.Load')} {self._last_load:.0f}%")
             self.count_label.setText(f"{_('Status.TotalFrames')}: {self._frame_count}")
             self.status_label.setText(_("Status.Connected") if self._connected else _("Status.Disconnected"))
+            self._refresh_error_stat_label()
         # docks
         self.send_dock.setWindowTitle(_("Window.SendMessages"))
         self.filter_dock.setWindowTitle(_("Window.Filters"))

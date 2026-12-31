@@ -1,5 +1,6 @@
 pyusb>=1.2.1
 PySide6>=6.5
+PyYAML>=6.0
 # Windows: pyusb requires libusb-1.0.dll. Install via:
 #   pip install libusb  (bundles the DLL)
 # Or manually download from https://libusb.info and place libusb-1.0.dll in PATH.

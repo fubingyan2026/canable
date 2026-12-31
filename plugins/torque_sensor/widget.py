@@ -47,7 +47,7 @@ _HW_ZERO_TIMEOUT_MS = 700
 
 # ── i18n keys（plugin.init() 注册）──
 _I18N_KEYS = {
-    "Torque.Title":             ("扭矩传感器",              "Torque Sensor"),
+    "Torque.Title":             ("鑫精诚扭矩传感器",        "XinJingCheng Torque Sensor"),
     "Torque.Config":            ("上报配置",                "Reporting Config"),
     "Torque.SampleRate":        ("采样率",                  "Sample Rate"),
     "Torque.SetSampleRate":     ("设置采样率",              "Set Sample Rate"),

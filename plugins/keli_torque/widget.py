@@ -69,7 +69,7 @@ class _FloatSpin(_WheelSpin, QDoubleSpinBox):
 
 
 _I18N_KEYS = {
-    "Keli.Title":            ("柯力传感器",        "Keli Sensor"),
+    "Keli.Title":            ("柯力扭矩传感器",   "Keli Torque Sensor"),
     "Keli.Config":           ("传感器配置",          "Sensor Config"),
     "Keli.Addr":             ("地址",                "Address"),
     "Keli.Interval":         ("发数间隔",            "Interval"),
@@ -95,7 +95,7 @@ _I18N_KEYS = {
     "Keli.Date":             ("日期",                "Date"),
     "Keli.Type":             ("类型码",              "Type"),
     "Keli.NoData":           ("—",                   "—"),
-    "Keli.Unit.N":           ("N",                   "N"),
+    "Keli.Unit.N":           ("N.m",                 "N.m"),
     "Keli.Unit.Ms":          ("ms",                  "ms"),
     "Keli.Unit.Times":       ("次",                  "times"),
 
@@ -456,7 +456,7 @@ class KeliPanel(QWidget):
         row.addStretch(1)
         lay.addLayout(row)
 
-        self._scope = ValueScope(_("Keli.Title"), style.FG_ACCENT, "N")
+        self._scope = ValueScope(_("Keli.Title"), style.FG_ACCENT, _("Keli.Unit.N"))
         self._scope.set_no_data_text(_("Keli.ScopeNoData"))
         lay.addWidget(self._scope, 1)
         return box

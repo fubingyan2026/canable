@@ -1,17 +1,1 @@
 name,can_id,extended,rtr,fd,brs,dlc,data,period_ms,enabled
-开始,0x1,False,False,False,False,8,00 00 00 00 00 00 00 00,100.0,False
-允许充电,0x2,False,False,False,False,8,EA D1 01 04 FF 1B E0 F5,100.0,False
-结束,0x3,False,False,False,False,8,00 00 00 00 00 00 00 00,100.0,False
-电压请求,0x2,False,False,False,False,8,EA D1 01 04 FF 02 F9 F5,100.0,False
-zero,0x601,False,False,True,True,8,23 31 25 00 01 00 00 00,100.0,False
-bound,0x601,False,False,True,True,8,23 40 25 00 03 00 00 00,100.0,False
-cx,0x80,False,False,True,True,8,00 00 00 00 00 00 00 00,100.0,False
-save,0x601,False,False,True,True,8,23 39 25 00 01 00 00 00,100.0,False
-rb,0x601,False,False,True,True,8,40 40 25 00 00 00 00 00,100.0,False
-固件版本,0x601,False,False,True,True,8,40 0A 10 00 00 00 00 00,100.0,False
-V1,0x601,False,False,True,True,8,60 00 00 00 00 00 00 00,100.0,False
-v2,0x601,False,False,True,True,8,70 00 00 00 00 00 00 00,100.0,False
-LZ设置5M波特率,0x24,False,False,False,False,8,01 49 00 00 40 4B 4C 00,100.0,False
-LZ保存&重启,0x3F,False,False,False,False,8,00 00 00 00 00 00 00 00,100.0,False
-LZ-ID2标零,0x44,False,False,False,False,8,00 96 01 00 00 00 00 00,100.0,False
-LZ-ID1标零,0x24,False,False,False,False,8,00 96 01 00 00 00 00 00,100.0,False

@@ -40,6 +40,73 @@ from .protocol import _ElmueProtocol
 
 _LIBUSB_FAILURE_KINDS = {-7: "timeout", -8: "overflow", -9: "pipe"}
 
+# Process-wide serialization for USB backend lazy init, enumeration, open, and
+# interface release. Runtime bulk/control I/O stays per-instance.
+_USB_ENUM_LOCK = threading.RLock()
+_OPEN_DEVICES: dict = {}
+_BACKEND_WARMED = False
+
+
+def _warm_default_backend() -> None:
+    """Serialize pyusb's lazy libusb1 singleton initialization."""
+    global _BACKEND_WARMED
+    if _BACKEND_WARMED:
+        return
+    try:
+        import usb.backend.libusb1 as libusb1
+        libusb1.get_backend()
+    except Exception:
+        pass
+    _BACKEND_WARMED = True
+
+
+def _normalize_port_numbers(raw) -> Optional[tuple[int, ...]]:
+    if not raw or not isinstance(raw, (tuple, list)):
+        return None
+    if not all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in raw):
+        return None
+    return tuple(int(v) for v in raw)
+
+
+def _device_key(dev, backend=None):
+    bus = getattr(dev, "bus", None)
+    address = getattr(dev, "address", None)
+    if (isinstance(bus, int) and not isinstance(bus, bool)
+            and isinstance(address, int) and not isinstance(address, bool)):
+        b = backend if backend is not None else getattr(getattr(dev, "_ctx", None), "backend", None)
+        return ("usb", id(b) if b is not None else None, bus, address)
+    return ("obj", id(dev))
+
+
+def _read_usb_strings(dev) -> tuple[str, str, str, bool]:
+    try:
+        mfg = usb.util.get_string(dev, getattr(dev, "iManufacturer", 0)) or ""
+        prd = usb.util.get_string(dev, getattr(dev, "iProduct", 0)) or ""
+        ser = usb.util.get_string(dev, getattr(dev, "iSerialNumber", 0)) or ""
+        return mfg, prd, ser, True
+    except Exception:
+        # On Windows (WinUSB), reading strings from a device held by another
+        # process fails; callers fall back to VID/PID/bus:address.
+        return "", "", "", False
+
+
+def _dispose_quietly(dev) -> None:
+    try:
+        usb.util.dispose_resources(dev)
+    except Exception:
+        logger.debug("USB resource cleanup failed", exc_info=True)
+
+
+def _format_dev_tag(info: dict) -> str:
+    bus = info.get("bus")
+    address = info.get("address")
+    serial = info.get("serial")
+    if bus is not None and address is not None:
+        return f"{bus}:{address}/{serial}" if serial else f"{bus}:{address}"
+    if serial:
+        return f"serial={serial}"
+    return f"VID=0x{info.get('vid', CANABLE_VID):04X}:PID=0x{info.get('pid', CANABLE_PID):04X}"
+
 
 def _usb_failure_kind(error: usb.core.USBError) -> str | None:
     if isinstance(error, usb.core.USBTimeoutError):
@@ -70,18 +137,37 @@ class CANableCommandError(RuntimeError):
 
 
 class ZDTCanable:
-    def __init__(self, vid=None, pid=None, serial=None, port=None, backend=None):
+    def __init__(self, vid=None, pid=None, serial=None, port=None, backend=None,
+                 port_numbers=None):
         self.vid    = vid or CANABLE_VID
         self.pid    = pid or CANABLE_PID
+        if serial is not None:
+            if not isinstance(serial, str) or not serial.strip():
+                raise ValueError("serial must be a non-empty string")
+            serial = serial.strip()
         self.serial = serial
         if port is not None and (not isinstance(port, (tuple, list)) or len(port) != 2
-                                 or not all(isinstance(v, int) and v >= 0 for v in port)):
+                                 or not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in port)):
             raise ValueError("port must be a USB (bus, address) pair")
         self._port = tuple(port) if port is not None else None
+        if port_numbers is not None:
+            if (not isinstance(port_numbers, (tuple, list)) or not port_numbers
+                    or not all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in port_numbers)):
+                raise ValueError("port_numbers must be a non-empty sequence of positive integers")
+            port_numbers = tuple(port_numbers)
+        self._port_numbers = port_numbers
         self._backend = backend
         self.dev:    Optional[usb.core.Device] = None
         self.ep_out: Optional[usb.core.Endpoint] = None
         self.ep_in:  Optional[usb.core.Endpoint] = None
+        self._open_key = None
+        self._bus: Optional[int] = None
+        self._address: Optional[int] = None
+        self._actual_port_numbers: Optional[tuple[int, ...]] = None
+        self._device_serial: Optional[str] = None
+        # Default True so tests injecting bus.dev directly still reset on close().
+        # _open() sets this False until interface 0 is claimed.
+        self._can_touch_device: bool = True
 
         self._lock       = threading.RLock()
         self._lifecycle_lock = threading.RLock()
@@ -148,6 +234,41 @@ class ZDTCanable:
         return self._running
 
     @property
+    def bus(self) -> Optional[int]:
+        return self._bus
+
+    @property
+    def address(self) -> Optional[int]:
+        return self._address
+
+    @property
+    def port_numbers(self) -> Optional[tuple[int, ...]]:
+        return self._actual_port_numbers
+
+    @property
+    def device_serial(self) -> Optional[str]:
+        return self._device_serial
+
+    def _selector_desc(self) -> str:
+        parts = [f"VID=0x{self.vid:04X}", f"PID=0x{self.pid:04X}"]
+        if self._port is not None:
+            parts.append(f"port={self._port[0]}:{self._port[1]}")
+        if self._port_numbers is not None:
+            parts.append(f"port_numbers={self._port_numbers}")
+        if self.serial is not None:
+            parts.append(f"serial={self.serial}")
+        return ", ".join(parts)
+
+    def _device_tag(self) -> str:
+        if self._bus is not None and self._address is not None:
+            if self._device_serial:
+                return f"{self._bus}:{self._address}/{self._device_serial}"
+            return f"{self._bus}:{self._address}"
+        if self._device_serial:
+            return f"serial={self._device_serial}"
+        return self._selector_desc()
+
+    @property
     def fd_mode(self) -> bool:
         return self._fd_mode
 
@@ -162,28 +283,42 @@ class ZDTCanable:
     #  Device enumeration
     # ================================================================
     @staticmethod
-    def list_devices() -> List[dict]:
-        devs = []
-        for d in usb.core.find(find_all=True, idVendor=CANABLE_VID, idProduct=CANABLE_PID):
-            strings_ok = True
-            try:
-                mfg = usb.util.get_string(d, d.iManufacturer) or ""
-                prd = usb.util.get_string(d, d.iProduct) or ""
-                ser = usb.util.get_string(d, d.iSerialNumber) or ""
-            except Exception:
-                # 设备已被本进程打开（占用）时读取字符串可能失败；
-                # 这不影响列举结果，上层会用 VID/PID/总线地址兜底显示。
-                mfg = prd = ser = ""
-                strings_ok = False
-            devs.append({
-                "backend": "elmue",
-                "vid": CANABLE_VID, "pid": CANABLE_PID,
-                "manufacturer": mfg, "product": prd, "serial": ser,
-                "path": None,
-                "bus": getattr(d, "bus", None),
-                "address": getattr(d, "address", None),
-                "strings_ok": strings_ok,
-            })
+    def list_devices(vid=None, pid=None, backend=None) -> List[dict]:
+        target_vid = CANABLE_VID if vid is None else vid
+        target_pid = CANABLE_PID if pid is None else pid
+        devs: List[dict] = []
+        with _USB_ENUM_LOCK:
+            if backend is None:
+                _warm_default_backend()
+            find_kwargs = dict(find_all=True, idVendor=target_vid, idProduct=target_pid)
+            if backend is not None:
+                find_kwargs["backend"] = backend
+            for d in (usb.core.find(**find_kwargs) or ()):
+                try:
+                    key = _device_key(d, backend)
+                    existing = _OPEN_DEVICES.get(key)
+                    if existing is not None:
+                        mfg = existing["manufacturer"]
+                        prd = existing["product"]
+                        ser = existing["serial"]
+                        strings_ok = existing["strings_ok"]
+                        in_use = True
+                    else:
+                        mfg, prd, ser, strings_ok = _read_usb_strings(d)
+                        in_use = False
+                    devs.append({
+                        "backend": "elmue",
+                        "vid": target_vid, "pid": target_pid,
+                        "manufacturer": mfg, "product": prd, "serial": ser,
+                        "path": None,
+                        "bus": getattr(d, "bus", None),
+                        "address": getattr(d, "address", None),
+                        "port_numbers": _normalize_port_numbers(getattr(d, "port_numbers", None)),
+                        "strings_ok": strings_ok,
+                        "in_use": in_use,
+                    })
+                finally:
+                    _dispose_quietly(d)
         return devs
 
     # ================================================================
@@ -198,24 +333,115 @@ class ZDTCanable:
             raise RuntimeError("USB device is already open")
         if self._recv_thr is not None and self._recv_thr.is_alive():
             raise RuntimeError("previous receive thread has not exited")
-        kwargs = dict(idVendor=self.vid, idProduct=self.pid)
-        if self._backend is not None:
-            kwargs["backend"] = self._backend
-        if self._port is not None:
-            kwargs.update(bus=self._port[0], address=self._port[1])
-        if self.serial:
-            kwargs.setdefault("serial_number", self.serial)
-        logger.debug("查找设备: VID=0x%04X PID=0x%04X", self.vid, self.pid)
-        self.dev = usb.core.find(**kwargs)
-        if self.dev is None:
-            raise RuntimeError(f"CANable not found (VID=0x{self.vid:04X}, PID=0x{self.pid:04X})")
 
-        # 获取设备序列号用于日志追踪
-        try:
-            sn = usb.util.get_string(self.dev, self.dev.iSerialNumber)
-            logger.info("设备已打开: serial=%s", sn)
-        except Exception:
-            logger.info("设备已打开: serial=<unknown>")
+        logger.debug("查找设备: %s", self._selector_desc())
+        with _USB_ENUM_LOCK:
+            if self._backend is None:
+                _warm_default_backend()
+            find_kwargs = dict(find_all=True, idVendor=self.vid, idProduct=self.pid)
+            if self._backend is not None:
+                find_kwargs["backend"] = self._backend
+            if self._port is not None:
+                find_kwargs.update(bus=self._port[0], address=self._port[1])
+            # Do not pass serial_number into usb.core.find(): pyusb probes
+            # every matching device including ones already opened by this process.
+            candidates = list(usb.core.find(**find_kwargs) or ())
+            matched_dev = None
+            matched_key = None
+            matched_info = None
+            open_conflict_tag = None
+            try:
+                for idx, d in enumerate(candidates):
+                    keep = False
+                    try:
+                        pnums = _normalize_port_numbers(getattr(d, "port_numbers", None))
+                        if self._port_numbers is not None and pnums != self._port_numbers:
+                            continue
+
+                        key = _device_key(d, self._backend)
+                        existing = _OPEN_DEVICES.get(key)
+                        if existing is not None:
+                            if self.serial is not None:
+                                if existing["serial"] == self.serial:
+                                    open_conflict_tag = _format_dev_tag(existing)
+                                    break
+                                continue
+                            if self._port is not None or self._port_numbers is not None:
+                                open_conflict_tag = _format_dev_tag(existing)
+                                break
+                            if open_conflict_tag is None:
+                                open_conflict_tag = _format_dev_tag(existing)
+                            continue
+
+                        if self.serial is not None:
+                            try:
+                                ser = usb.util.get_string(d, getattr(d, "iSerialNumber", 0)) or ""
+                            except Exception:
+                                ser = ""
+                            if ser != self.serial:
+                                continue
+                            try:
+                                mfg = usb.util.get_string(d, getattr(d, "iManufacturer", 0)) or ""
+                                prd = usb.util.get_string(d, getattr(d, "iProduct", 0)) or ""
+                                strings_ok = True
+                            except Exception:
+                                mfg = prd = ""
+                                strings_ok = False
+                        else:
+                            mfg, prd, ser, strings_ok = _read_usb_strings(d)
+
+                        matched_dev = d
+                        matched_key = key
+                        matched_info = {
+                            "vid": self.vid,
+                            "pid": self.pid,
+                            "bus": getattr(d, "bus", None),
+                            "address": getattr(d, "address", None),
+                            "port_numbers": pnums,
+                            "manufacturer": mfg,
+                            "product": prd,
+                            "serial": ser,
+                            "strings_ok": strings_ok,
+                        }
+                        keep = True
+                        break
+                    finally:
+                        if not keep:
+                            _dispose_quietly(d)
+                else:
+                    idx = len(candidates)
+                for rest in candidates[idx + 1:]:
+                    _dispose_quietly(rest)
+            except Exception:
+                if matched_dev is not None:
+                    _dispose_quietly(matched_dev)
+                raise
+
+            if matched_dev is None:
+                if open_conflict_tag is not None:
+                    raise RuntimeError(
+                        f"CANable device is already open in this process ({open_conflict_tag})"
+                    )
+                raise RuntimeError(f"CANable not found ({self._selector_desc()})")
+
+            self.dev = matched_dev
+            self._open_key = matched_key
+            self._bus = matched_info["bus"]
+            self._address = matched_info["address"]
+            self._actual_port_numbers = matched_info["port_numbers"]
+            self._device_serial = matched_info["serial"] or None
+            self._can_touch_device = False
+            _OPEN_DEVICES[matched_key] = matched_info
+
+            try:
+                self._setup_usb()
+                self._can_touch_device = True
+            except Exception:
+                self.close()
+                raise
+
+        logger.info("[%s] 设备已打开: serial=%s",
+                    self._device_tag(), self._device_serial or "<unknown>")
 
         try:
             self._capabilities = self._capabilities_fd = 0
@@ -223,7 +449,6 @@ class ZDTCanable:
             self._can_clock = 160_000_000
             self._nominal_limits = TimingLimits()
             self._data_limits = DATA_LIMITS
-            self._setup_usb()
             self._init_device()
             self._clear_receive_buffers(drain=True)
             self._nominal_configured = self._data_configured = False
@@ -233,37 +458,44 @@ class ZDTCanable:
         except Exception:
             self.close()
             raise
-        logger.debug("协议检测完成: protocol=%s", self._protocol)
+        logger.debug("[%s] 协议检测完成: protocol=%s", self._device_tag(), self._protocol)
 
     def close(self):
         with self._lifecycle():
             self._close()
 
     def _close(self):
-        logger.debug("关闭设备")
+        tag = self._device_tag()
+        logger.debug("[%s] 关闭设备", tag)
         self.stop_listening()
-        if self.dev is not None:
+        if self.dev is not None and self._can_touch_device:
             try:
                 # Also reset after an unconfirmed START: a failed feedback
                 # read does not prove that the controller stayed stopped.
                 with self._lock:
                     self._stop_controller()
             except Exception:
-                logger.debug("CAN reset during close failed", exc_info=True)
-        # 关闭 LED 识别（非关键操作，短超时避免阻塞断开）
-        try:
-            self._ctrl_out(GS_ReqIdentify, data=struct.pack('<I', 0), timeout=100)
-        except Exception:
-            pass
+                logger.debug("[%s] CAN reset during close failed", tag, exc_info=True)
+            # 关闭 LED 识别（非关键操作，短超时避免阻塞断开）
+            try:
+                self._ctrl_out(GS_ReqIdentify, data=struct.pack('<I', 0), timeout=100)
+            except Exception:
+                pass
         self._running = False
         self._session_id += 1
-        with self._lock, self._receive_lock:
+        with self._lock, self._receive_lock, _USB_ENUM_LOCK:
+            open_key = self._open_key
             if self.dev is not None:
-                try:
-                    usb.util.dispose_resources(self.dev)
-                except Exception:
-                    logger.debug("USB resource cleanup failed", exc_info=True)
+                _dispose_quietly(self.dev)
                 self.dev = None
+            if open_key is not None:
+                _OPEN_DEVICES.pop(open_key, None)
+            self._open_key = None
+            self._bus = None
+            self._address = None
+            self._actual_port_numbers = None
+            self._device_serial = None
+            self._can_touch_device = True
             self.ep_in = self.ep_out = None
             self._nominal_configured = self._data_configured = False
             self._clear_receive_buffers()
@@ -276,11 +508,17 @@ class ZDTCanable:
             pass
 
         try:
-            self.dev.set_configuration()
+            cfg = self.dev.get_active_configuration()
         except usb.core.USBError:
-            pass
-        cfg = self.dev.get_active_configuration()
+            cfg = None
+        if cfg is None:
+            try:
+                self.dev.set_configuration()
+            except usb.core.USBError:
+                pass
+            cfg = self.dev.get_active_configuration()
         intf = cfg[(0, 0)]
+        usb.util.claim_interface(self.dev, intf.bInterfaceNumber)
 
         self.ep_in = usb.util.find_descriptor(
             intf, custom_match=lambda e: e.bEndpointAddress == EP_IN)
@@ -306,7 +544,7 @@ class ZDTCanable:
         if caps and len(caps) >= 4:
             self._capabilities = struct.unpack_from('<I', bytes(caps), 0)[0]
             self._load_timing_limits(bytes(caps))
-            logger.info("capabilities: 0x%X", self._capabilities)
+            logger.info("[%s] capabilities: 0x%X", self._device_tag(), self._capabilities)
         else:
             raise RuntimeError("device returned invalid capabilities")
         self._detect_protocol()
@@ -317,7 +555,7 @@ class ZDTCanable:
         if ver and len(ver) >= 12:
             sw = struct.unpack_from('<I', bytes(ver), 4)[0]
             hw = struct.unpack_from('<I', bytes(ver), 8)[0]
-            logger.info("firmware: 0x%08X, hardware: 0x%08X", sw, hw)
+            logger.info("[%s] firmware: 0x%08X, hardware: 0x%08X", self._device_tag(), sw, hw)
 
     def _reset_device(self):
         flags = ELM_DevFlagProtocolElmue
@@ -326,17 +564,17 @@ class ZDTCanable:
                            data=struct.pack('<II', 0, flags))
             time.sleep(0.05)
         except usb.core.USBError:
-            logger.debug("RESET failed (device may already be closed)")
+            logger.debug("[%s] RESET failed (device may already be closed)", self._device_tag())
 
     def _detect_protocol(self):
         if self._capabilities & ELM_DevFlagProtocolElmue:
             self._protocol = "elmue"
             self._parser = _ElmueProtocol()
-            logger.info("using ElmueSoft variable-length protocol")
+            logger.info("[%s] using ElmueSoft variable-length protocol", self._device_tag())
         else:
             self._protocol = "legacy"
             self._parser = None
-            logger.info("using Legacy fixed-length protocol (80 bytes)")
+            logger.info("[%s] using Legacy fixed-length protocol (80 bytes)", self._device_tag())
 
     # ================================================================
     #  USB control transfers
@@ -457,8 +695,8 @@ class ZDTCanable:
         self._needs_reconfigure = False
         self._last_error_info = None
         time.sleep(0.05)  # allow transceiver/isolator to power up
-        logger.info("CAN started (protocol=%s, FD=%s, loopback=%s, flags=0x%X, bitrate=%s, data_bitrate=%s)",
-                    self._protocol, self._fd_mode, bool(flags & GS_DevFlagLoopback),
+        logger.info("[%s] CAN started (protocol=%s, FD=%s, loopback=%s, flags=0x%X, bitrate=%s, data_bitrate=%s)",
+                    self._device_tag(), self._protocol, self._fd_mode, bool(flags & GS_DevFlagLoopback),
                     flags, self._bitrate, self._data_bitrate)
 
     def stop(self):
@@ -486,7 +724,7 @@ class ZDTCanable:
             self._nominal_configured = self._data_configured = False
             self._needs_reconfigure = True
             self._clear_receive_buffers(drain=True)
-        logger.info("CAN stopped")
+        logger.info("[%s] CAN stopped", self._device_tag())
 
     def recover(self):
         with self._lifecycle():
@@ -495,7 +733,7 @@ class ZDTCanable:
             self.start()
             self._tx_blocked_until = time.monotonic() + 0.3
             self._resume_listener(listening)
-            logger.info("CAN recovered")
+            logger.info("[%s] CAN recovered", self._device_tag())
 
     def _clear_receive_buffers(self, drain=False):
         with self._receive_lock:
@@ -552,8 +790,8 @@ class ZDTCanable:
             self._bitrate = bitrate
             self._sample_point = sample_point
             self._nominal_configured = True
-        logger.info("nominal bitrate set: %g bps (brp=%d seg1=%d seg2=%d sjw=%d sample=%.3f%%)",
-                    timing.bitrate, brp, seg1, seg2, sjw, timing.sample_point * 100)
+        logger.info("[%s] nominal bitrate set: %g bps (brp=%d seg1=%d seg2=%d sjw=%d sample=%.3f%%)",
+                    self._device_tag(), timing.bitrate, brp, seg1, seg2, sjw, timing.sample_point * 100)
 
     def set_data_bitrate(self, data_bitrate: int, sample_point: float | None = None):
         with self._lock:
@@ -569,8 +807,8 @@ class ZDTCanable:
             self._data_bitrate = data_bitrate
             self._data_sample_point = 0.5 if data_bitrate == 8_000_000 else sample_point
             self._data_configured = True
-        logger.info("data bitrate set: %g bps (brp=%d seg1=%d seg2=%d sjw=%d sample=%.3f%%)",
-                    timing.bitrate, brp, seg1, seg2, sjw, timing.sample_point * 100)
+        logger.info("[%s] data bitrate set: %g bps (brp=%d seg1=%d seg2=%d sjw=%d sample=%.3f%%)",
+                    self._device_tag(), timing.bitrate, brp, seg1, seg2, sjw, timing.sample_point * 100)
 
     def _calc_bitrate_params(self, bitrate: int, data_phase: bool = False,
                              sample_point: float | None = None):
@@ -628,7 +866,7 @@ class ZDTCanable:
         except usb.core.USBError as e:
             pipe_error = _usb_failure_kind(e) == "pipe"
             if pipe_error or short_write:
-                logger.warning("USB TX failed; recovering controller: %s", e)
+                logger.warning("[%s] USB TX failed; recovering controller: %s", self._device_tag(), e)
                 try:
                     if pipe_error:
                         self.ep_out.clear_halt()
@@ -636,7 +874,7 @@ class ZDTCanable:
                     self._tx_blocked_until = time.monotonic() + 0.5
                 except Exception:
                     self._running = False
-                    logger.exception("USB TX recovery failed")
+                    logger.exception("[%s] USB TX recovery failed", self._device_tag())
                     raise
             # Never retransmit automatically: the device may have accepted it.
             raise
@@ -740,6 +978,13 @@ class ZDTCanable:
                     self._parser.reset_rx()
                 self._rx_overflow = True
                 return None
+            if kind == "pipe":
+                logger.warning("[%s] USB RX pipe stalled; clearing halt: %s",
+                               self._device_tag(), error)
+                self.ep_in.clear_halt()
+                if self._parser is not None:
+                    self._parser.reset_rx()
+                return None
             raise
 
     def _notify_overflow(self):
@@ -788,6 +1033,13 @@ class ZDTCanable:
 
     def read_error_register(self) -> Optional[str]:
         return self._last_error_info
+
+    def clear_tx_echo_markers(self) -> int:
+        """Clear pending ElmueSoft TX echo markers after bus-side aborts or timeouts."""
+        with self._lock:
+            if self._parser is None:
+                return 0
+            return self._parser.clear_tx_frames()
 
     def identify(self, duration_ms: int = 1000):
         try:
@@ -992,6 +1244,6 @@ class ZDTCanable:
             except Exception as e:
                 signature = (type(e), getattr(e, "backend_error_code", None), str(e))
                 if signature != last_error and self._running and not stop_event.is_set():
-                    logger.warning("receive error: %s", e)
+                    logger.warning("[%s] receive error: %s", self._device_tag(), e)
                 last_error = signature
                 stop_event.wait(0.01)

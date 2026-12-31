@@ -172,14 +172,22 @@ class TraceModel(QAbstractTableModel):
                 return Qt.AlignCenter
 
         if role == Qt.ToolTipRole:
+            if f.is_error:
+                return f._error_info
             return f"ID: 0x{f.can_id:X}  DLC: {f.dlc}\nData: {f.data.hex(' ').upper()}"
 
         return None
 
     # ---------- public methods ---------- #
+    @staticmethod
+    def _frame_key(frame: CANFrame) -> Tuple[int, bool]:
+        if frame.is_error:
+            return (-1, False)
+        return (frame.can_id, frame.extended)
+
     def _prepare(self, frame: CANFrame) -> list:
         """更新统计并格式化一行（不触碰模型结构）。"""
-        cid = (frame.can_id, frame.extended)
+        cid = self._frame_key(frame)
         now = frame.timestamp
         count = self._counts.get(cid, 0) + 1
         self._counts[cid] = count
@@ -232,7 +240,7 @@ class TraceModel(QAbstractTableModel):
             del self._rows[:overflow]
             del self._text[:overflow]
             for old in dropped:
-                self._release((old.can_id, old.extended))
+                self._release(self._frame_key(old))
             self.endRemoveRows()
 
         texts = [self._prepare(f) for f in frames]
@@ -241,15 +249,56 @@ class TraceModel(QAbstractTableModel):
         for frame, txt in zip(frames, texts):
             self._rows.append(frame)
             self._text.append(txt)
-            cid = (frame.can_id, frame.extended)
+            cid = self._frame_key(frame)
             self._live[cid] = self._live.get(cid, 0) + 1
         self.endInsertRows()
 
     def _add_frames_collapsed(self, frames):
-        """折叠模式：整批一次 reset（最多每批一次，而不是每帧一次）。"""
+        """折叠模式：稳态下原地更新（O(batch) + dataChanged），避免反复全表 reset。"""
         n = len(frames)
         cap = self._max_rows
-        overflow = len(self._rows) + n - cap if cap else 0
+        overflow = max(0, len(self._rows) + n - cap) if cap else 0
+        new_cids = [self._frame_key(f) for f in frames]
+        cid_to_vis = self._cid_to_vis
+        all_known = bool(self._view_rows) and all(cid in cid_to_vis for cid in new_cids)
+        evicts_unseen = False
+        if all_known and overflow > 0:
+            new_cid_set = set(new_cids)
+            for cid, vis_pos in cid_to_vis.items():
+                if self._view_rows[vis_pos] < overflow and cid not in new_cid_set:
+                    evicts_unseen = True
+                    break
+
+        if all_known and not evicts_unseen:
+            min_vis = len(self._view_rows)
+            max_vis = -1
+            for frame, cid in zip(frames, new_cids):
+                txt = self._prepare(frame)
+                self._rows.append(frame)
+                self._text.append(txt)
+                self._live[cid] = self._live.get(cid, 0) + 1
+                vis_pos = cid_to_vis[cid]
+                self._view_rows[vis_pos] = len(self._rows) - 1
+                if vis_pos < min_vis:
+                    min_vis = vis_pos
+                if vis_pos > max_vis:
+                    max_vis = vis_pos
+            if overflow > 0:
+                dropped = self._rows[:overflow]
+                del self._rows[:overflow]
+                del self._text[:overflow]
+                for old in dropped:
+                    self._release(self._frame_key(old))
+                view_rows = self._view_rows
+                for i in range(len(view_rows)):
+                    view_rows[i] -= overflow
+            if max_vis >= min_vis:
+                self.dataChanged.emit(
+                    self.index(min_vis, 0),
+                    self.index(max_vis, self.columnCount() - 1),
+                )
+            return
+
         texts = [self._prepare(f) for f in frames]
         self.beginResetModel()
         if overflow > 0:
@@ -257,11 +306,10 @@ class TraceModel(QAbstractTableModel):
             del self._rows[:overflow]
             del self._text[:overflow]
             for old in dropped:
-                self._release((old.can_id, old.extended))
-        for frame, txt in zip(frames, texts):
+                self._release(self._frame_key(old))
+        for frame, txt, cid in zip(frames, texts, new_cids):
             self._rows.append(frame)
             self._text.append(txt)
-            cid = (frame.can_id, frame.extended)
             self._live[cid] = self._live.get(cid, 0) + 1
         self._rebuild_view()
         self.endResetModel()
@@ -274,7 +322,7 @@ class TraceModel(QAbstractTableModel):
         self._view_rows.clear()
         self._cid_to_vis.clear()
         for i, f in enumerate(self._rows):
-            cid = (f.can_id, f.extended)
+            cid = self._frame_key(f)
             vis_pos = self._cid_to_vis.get(cid)
             if vis_pos is not None:
                 # 已存在：更新指向为更晚的索引

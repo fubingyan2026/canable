@@ -98,17 +98,20 @@ class PluginContext:
         return None
 
     def send_latest_frame(self, frame: CANFrame, max_queue_age: float, *,
-                          interval_ms: int | None = None) -> None:
-        """Coalesce queued copies of a cyclic frame using its object identity."""
+                          interval_ms: int | None = None,
+                          slot_key: object = None) -> None:
+        """Coalesce queued copies of a cyclic frame by slot_key or object identity."""
         worker = self._mw._worker
         if worker is not None and self.is_connected():
-            worker.send_latest(frame, max_queue_age, interval_ms=interval_ms)
+            worker.send_latest(frame, max_queue_age, interval_ms=interval_ms,
+                               slot_key=slot_key)
 
-    def cancel_latest_frame(self, frame: CANFrame) -> None:
+    def cancel_latest_frame(self, frame: CANFrame | None = None, *,
+                            slot_key: object = None) -> None:
         """Remove a cyclic frame still waiting in the worker queue."""
         worker = self._mw._worker
         if worker is not None:
-            worker.cancel_latest(frame)
+            worker.cancel_latest(frame, slot_key=slot_key)
 
     # ----- 设置持久化 -----
     def get_setting(self, key: str, default=None):

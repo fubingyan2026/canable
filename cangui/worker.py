@@ -16,6 +16,11 @@ from typing import List, Optional
 from PySide6.QtCore import Signal, QMutex, QMutexLocker, QObject, Slot
 from usb.core import USBError
 
+from .can_errors import (
+    CANBusDiagnostic,
+    diagnose_error_frame,
+    format_tx_echo_exhausted_diag,
+)
 from .i18n import _
 
 from canable_sdk import ZDTCanable, CANFrame, TxEchoExhaustedError
@@ -71,7 +76,9 @@ class CANWorker(QObject):
     timing_configured = Signal(object, object)  # nominal and data-phase BitTiming
     device_details = Signal(str, object)   # firmware version and optional board info
     error         = Signal(str)
+    bus_error     = Signal(str, str, str)  # severity, summary, detail
     bus_stats     = Signal(float, int)     # load%, fps
+    error_stats   = Signal(object)         # {"total", "tx_fail", "rx_fail", "bus_err", "by_reason", "last_error"}
     noack_warning = Signal(str)            # NO-ACK 提示
 
     def __init__(self, parent: Optional[QObject] = None, *, device: Optional[dict] = None):
@@ -96,8 +103,22 @@ class CANWorker(QObject):
         self.sample_point: Optional[float] = None
         self.data_sample_point: Optional[float] = None
         self._last_error_notify = 0.0    # 上次错误帧通知时间
-        self._error_count = 0            # 连续错误帧计数
-        self._last_error_time = 0.0      # 上次错误帧时间
+        self._last_noack_notify = 0.0    # 上次 NO-ACK 通知时间
+        self._error_count = 0            # 连续 BUS-OFF 计数
+        self._last_error_time = 0.0      # 上次 BUS-OFF 时间
+        self._last_bus_diag: Optional[CANBusDiagnostic] = None
+        self._bus_error_active = False
+        self._last_error_frame_ts = 0.0
+        self._last_bus_err_sig: Optional[tuple[str, str]] = None
+        self._last_bus_err_emit = 0.0
+        self._last_trace_err_sig: Optional[str] = None
+        self._last_trace_err_ts = 0.0
+        self._err_stats_mutex = QMutex()
+        self._err_stats = {"total": 0, "tx_fail": 0, "rx_fail": 0, "bus_err": 0}
+        self._err_reasons: dict[str, int] = {}
+        self._last_err_text = ""
+        self._err_stats_dirty = False
+        self._last_err_stats_emit = 0.0
         self._io_failures: dict[str, _IOFailure] = {}
         self._frame_buffer = deque(maxlen=10000)
         self._buffer_mutex = QMutex()
@@ -105,7 +126,7 @@ class CANWorker(QObject):
         # 发送队列：主线程放入，子线程在 run() 中取出执行
         self._send_queue: deque = deque()
         self._send_queue_full = False
-        self._latest_frames: dict[int, tuple[CANFrame, float]] = {}
+        self._latest_frames: dict[object, tuple[CANFrame, float]] = {}
         self._fast_rx_until = 0.0
         self._send_mutex = QMutex()
         # 升级任务：插件设置，worker 线程在 run() 循环中取出执行
@@ -296,25 +317,34 @@ class CANWorker(QObject):
             if len(self._send_queue) < MAX_TX_PENDING:
                 self._send_queue.append(frame)
                 return
-            if self._send_queue_full:
-                return
+            first_full = not self._send_queue_full
             self._send_queue_full = True
+        self._record_error_stat(
+            "tx_fail",
+            _("Status.ErrReasonQueueFull"),
+            _("Error.SendQueueFull"),
+        )
+        if not first_full:
+            return
         logger.warning("CAN 发送队列已满（%d 帧）", MAX_TX_PENDING)
         self.error.emit(_("Error.SendQueueFull"))
 
-    def send_latest(self, frame: CANFrame, max_queue_age: float, *, interval_ms: int | None = None):
+    def send_latest(self, frame: CANFrame, max_queue_age: float, *,
+                    interval_ms: int | None = None, slot_key: object = None):
+        key = id(frame) if slot_key is None else slot_key
         with QMutexLocker(self._send_mutex):
             if not self._connected:
                 return
             deadline = time.monotonic() + max_queue_age
-            self._latest_frames[id(frame)] = (frame, deadline)
+            self._latest_frames[key] = (frame, deadline)
             # Keep short reads between timer ticks, even when the queue is empty.
             if interval_ms is not None and interval_ms / 1000 < RX_TIMEOUT:
                 self._fast_rx_until = max(self._fast_rx_until, deadline)
 
-    def cancel_latest(self, frame: CANFrame):
+    def cancel_latest(self, frame: CANFrame | None = None, *, slot_key: object = None):
+        key = id(frame) if slot_key is None else slot_key
         with QMutexLocker(self._send_mutex):
-            self._latest_frames.pop(id(frame), None)
+            self._latest_frames.pop(key, None)
 
     def _process_send_queue(self):
         """在 run() 循环中调用，从队列取出帧并实际发送（子线程上下文）。"""
@@ -329,7 +359,8 @@ class CANWorker(QObject):
         for frame in pending:
             if not self._running or self._bus is None:
                 break
-            self._transmit(frame)
+            if self._transmit(frame):
+                return
         with QMutexLocker(self._send_mutex):
             if self._send_queue:
                 return
@@ -339,27 +370,176 @@ class CANWorker(QObject):
             if not self._running or self._bus is None:
                 break
             if time.monotonic() < deadline:
-                self._transmit(replace(frame))
+                if self._transmit(replace(frame)):
+                    return
 
-    def _transmit(self, frame: CANFrame):
+    def _transmit(self, frame: CANFrame) -> bool:
         frame.is_tx = True
         frame.timestamp = time.time()
         try:
             self._bus.send(frame, timeout=TX_TIMEOUT_MS)
         except Exception as error:
             self._handle_io_failure("TX", error, can_id=frame.can_id)
-            return
+            return isinstance(error, TxEchoExhaustedError)
         self._note_io_success("TX")
         with QMutexLocker(self._buffer_mutex):
             self._frame_buffer.append(frame)
+        return False
+
+    def _clear_tx_echo_markers(self) -> int:
+        if self._bus is None:
+            return 0
+        fn = getattr(self._bus, "clear_tx_echo_markers", None)
+        if fn is None:
+            return 0
+        try:
+            count = fn()
+            return count if isinstance(count, int) else 0
+        except Exception:
+            logger.exception("清除 TX 回显标记失败")
+            return 0
+
+    @staticmethod
+    def _strip_counters(text: str) -> str:
+        """Strip trailing TEC/REC tags so counter ticks throttle properly."""
+        if " [TEC=" in text:
+            text = text.split(" [TEC=", 1)[0]
+        parts = [tok for tok in text.split() if not tok.startswith(("TEC=", "REC="))]
+        return " ".join(parts)
+
+    def _emit_bus_diag(self, diag: CANBusDiagnostic, now: float, *, force: bool = False):
+        sig = (diag.severity, self._strip_counters(diag.summary))
+        if not force and sig == self._last_bus_err_sig and now - self._last_bus_err_emit < 1.0:
+            return
+        self._last_bus_err_sig = sig
+        self._last_bus_err_emit = now
+        self.bus_error.emit(diag.severity, diag.summary, diag.detail)
+
+    def _append_error_frame(
+        self,
+        frame: CANFrame,
+        diag: CANBusDiagnostic,
+        now: float,
+        *,
+        force: bool = False,
+    ):
+        sig = self._strip_counters(diag.raw_info or diag.summary)
+        if (
+            not force
+            and not diag.is_back_active
+            and sig == self._last_trace_err_sig
+            and now - self._last_trace_err_ts < 0.5
+        ):
+            return
+        self._last_trace_err_sig = sig
+        self._last_trace_err_ts = now
+        frame.timestamp = now
+        frame._error_info = diag.detail
+        with QMutexLocker(self._buffer_mutex):
+            self._frame_buffer.append(frame)
+
+    def _maybe_clear_bus_error(self, now: float):
+        if self._bus_error_active and now - self._last_error_frame_ts >= 1.5:
+            self._bus_error_active = False
+            self._last_bus_diag = None
+            self._last_bus_err_sig = None
+            self._error_count = 0
+            self.bus_error.emit("ok", "", "")
+
+    def _snapshot_error_stats_locked(self) -> dict:
+        return {
+            **self._err_stats,
+            "by_reason": dict(self._err_reasons),
+            "last_error": self._last_err_text,
+        }
+
+    def _record_error_stat(
+        self,
+        category: str,
+        reason: str,
+        detail: str = "",
+        *,
+        force_emit: bool = False,
+    ):
+        snap = None
+        now = time.monotonic()
+        with QMutexLocker(self._err_stats_mutex):
+            if category not in self._err_stats:
+                category = "bus_err"
+            self._err_stats[category] += 1
+            self._err_stats["total"] += 1
+            key = reason
+            if key not in self._err_reasons and len(self._err_reasons) >= 32:
+                key = "..."
+            self._err_reasons[key] = self._err_reasons.get(key, 0) + 1
+            self._last_err_text = detail or reason
+            self._err_stats_dirty = True
+            if (
+                force_emit
+                or self._err_stats["total"] == 1
+                or now - self._last_err_stats_emit >= 0.2
+            ):
+                self._err_stats_dirty = False
+                self._last_err_stats_emit = now
+                snap = self._snapshot_error_stats_locked()
+        if snap is not None:
+            self.error_stats.emit(snap)
+
+    def _flush_error_stats_if_due(self, *, force: bool = False):
+        snap = None
+        now = time.monotonic()
+        with QMutexLocker(self._err_stats_mutex):
+            if self._err_stats_dirty and (force or now - self._last_err_stats_emit >= 0.2):
+                self._err_stats_dirty = False
+                self._last_err_stats_emit = now
+                snap = self._snapshot_error_stats_locked()
+        if snap is not None:
+            self.error_stats.emit(snap)
+
+    def reset_error_stats(self):
+        with QMutexLocker(self._err_stats_mutex):
+            self._err_stats = {"total": 0, "tx_fail": 0, "rx_fail": 0, "bus_err": 0}
+            self._err_reasons.clear()
+            self._last_err_text = ""
+            self._err_stats_dirty = False
+            self._last_err_stats_emit = time.monotonic()
+            snap = self._snapshot_error_stats_locked()
+        self.error_stats.emit(snap)
 
     def _handle_io_failure(self, direction: str, error: Exception, *, can_id: int | None = None):
         if not self._running:
             return
-        self._report_io_failure(direction, error, can_id=can_id)
         if isinstance(error, TxEchoExhaustedError):
-            self._disconnect_reason = _("Error.TxEchoExhausted")
-        elif isinstance(error, USBError) and (
+            cleared = self._clear_tx_echo_markers()
+            with QMutexLocker(self._send_mutex):
+                self._send_queue.clear()
+                self._latest_frames.clear()
+                self._send_queue_full = False
+            now = time.time()
+            diag = format_tx_echo_exhausted_diag(self._last_bus_diag, cleared)
+            self._bus_error_active = True
+            self._last_error_frame_ts = now
+            self._record_error_stat(
+                "tx_fail",
+                _("Status.ErrReasonEchoReset"),
+                diag.summary,
+                force_emit=True,
+            )
+            self._emit_bus_diag(diag, now, force=True)
+            self._append_error_frame(
+                CANFrame(can_id=0, _error_info=diag.detail),
+                diag,
+                now,
+                force=True,
+            )
+            self._report_io_failure(direction, error, can_id=can_id)
+            return
+        if direction == "TX":
+            self._record_error_stat("tx_fail", _("Status.ErrReasonTxFail"), str(error))
+        else:
+            self._record_error_stat("rx_fail", _("Status.ErrReasonRxFail"), str(error))
+        self._report_io_failure(direction, error, can_id=can_id)
+        if isinstance(error, USBError) and (
             error.backend_error_code == -4 or error.errno == errno.ENODEV
         ):
             self._disconnect_reason = _("Error.USBDeviceLost")
@@ -456,39 +636,77 @@ class CANWorker(QObject):
             now = time.time()
             if frame is not None:
                 if frame.is_error:
-                    is_busoff = "BUS-OFF" in frame._error_info
-                    is_noack  = "NO-ACK" in frame._error_info
+                    diag = diagnose_error_frame(frame)
+                    if diag.clears_tx_echo:
+                        cleared = self._clear_tx_echo_markers()
+                        if cleared:
+                            logger.info("清除过期 TX 回显标记 %d 个（原因: %s）",
+                                        cleared, diag.raw_info)
 
-                    if is_busoff:
-                        if now - self._last_error_time > 1.0:
-                            self._error_count = 1
-                        else:
-                            self._error_count += 1
-                        self._last_error_time = now
-
-                        if now - self._last_error_notify >= 2.0:
-                            logger.warning("CAN 严重错误: %s (连续 %d 次)",
-                                           frame._error_info, self._error_count)
-                            self.error.emit(f"CAN: {frame._error_info}")
-                            self._last_error_notify = now
-
-                        if self._error_count >= 10:
-                            logger.warning("BUS-OFF 持续, 自动恢复控制器")
-                            try:
-                                self._bus.recover()
-                                self.error.emit(f"{_('Error.BusOffRecover')}")
-                            except Exception as e:
-                                logger.warning("自动恢复失败: %s", e)
-                            self._error_count = 0
-                            time.sleep(0.2)
-                    elif is_noack:
-                        if now - self._last_error_notify >= 5.0:
-                            self.noack_warning.emit("NO-ACK")
-                            logger.info("CAN NO-ACK (LEC 粘滞, 可能无设备应答)")
-                            self._last_error_notify = now
+                    if diag.is_back_active:
+                        self._bus_error_active = False
+                        self._last_bus_diag = None
+                        self._error_count = 0
+                        self._append_error_frame(frame, diag, now, force=True)
+                        self._emit_bus_diag(diag, now, force=True)
+                        logger.info("CAN 总线恢复: %s", diag.detail)
                     else:
-                        logger.debug("CAN 状态: %s", frame._error_info)
+                        self._bus_error_active = True
+                        self._last_bus_diag = diag
+                        self._last_error_frame_ts = now
+                        raw_tokens = set((diag.raw_info or "").split())
+                        is_counter_only = (
+                            diag.summary.startswith(_("BusErr.CounterUpdate"))
+                            or (bool(raw_tokens) and all(t.startswith(("TEC=", "REC=")) for t in raw_tokens))
+                        )
+                        if not is_counter_only:
+                            if any(tok in raw_tokens for tok in ("TX-TIMEOUT", "TX-OVERFLOW", "TX-FAIL")):
+                                cat = "tx_fail"
+                            elif any(tok in raw_tokens for tok in ("RX-FAIL", "USB-OVERFLOW", "RX-OVERFLOW")):
+                                cat = "rx_fail"
+                            else:
+                                cat = "bus_err"
+                            self._record_error_stat(cat, self._strip_counters(diag.summary), diag.detail)
+                        self._append_error_frame(frame, diag, now)
+                        self._emit_bus_diag(diag, now)
+
+                        if diag.is_bus_off:
+                            if now - self._last_error_time > 1.0:
+                                self._error_count = 1
+                            else:
+                                self._error_count += 1
+                            self._last_error_time = now
+
+                            if now - self._last_error_notify >= 2.0:
+                                logger.warning("CAN 严重错误: %s (连续 %d 次)",
+                                               diag.detail, self._error_count)
+                                self._last_error_notify = now
+
+                            if (
+                                self._error_count >= 10
+                                and getattr(self._bus, "_protocol", None) == "legacy"
+                            ):
+                                logger.warning("BUS-OFF 持续, 自动恢复 legacy 控制器")
+                                try:
+                                    self._bus.recover()
+                                    self.error.emit(f"{_('Error.BusOffRecover')}")
+                                except Exception as e:
+                                    logger.warning("自动恢复失败: %s", e)
+                                self._error_count = 0
+                                time.sleep(0.2)
+                        elif now - self._last_error_notify >= 2.0:
+                            if diag.severity == "error":
+                                logger.warning("CAN %s 错误: %s", diag.direction, diag.detail)
+                            else:
+                                logger.info("CAN %s 状态: %s", diag.direction, diag.detail)
+                            self._last_error_notify = now
+
+                        if "NO-ACK" in diag.raw_info and now - self._last_noack_notify >= 5.0:
+                            self.noack_warning.emit(diag.summary)
+                            self._last_noack_notify = now
                     continue
+
+                self._maybe_clear_bus_error(now)
 
                 if frame.is_tx:
                     frame_times.append(now)
@@ -513,10 +731,12 @@ class CANWorker(QObject):
             if frame is not None or load > 0.0 or last_stats_emit == 0.0:
                 if now - last_stats_emit >= 0.1:
                     self.bus_stats.emit(load, fps)
+                    self._flush_error_stats_if_due()
                     last_stats_emit = now
 
     def _close_bus(self):
         self.request_stop()
+        self._flush_error_stats_if_due(force=True)
         with QMutexLocker(self._send_mutex):
             self._send_queue.clear()
             self._latest_frames.clear()

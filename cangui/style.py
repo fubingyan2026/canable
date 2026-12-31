@@ -214,9 +214,17 @@ QStatusBar QLabel {{ color: {FG_DIM}; padding: 3px 5px; }}
 QLabel#statusLabel {{ border-radius: 4px; padding: 4px 9px; font-weight: 600; }}
 QLabel#statusLabel[connected="true"] {{ color: {FG_ACCENT}; background: {BG_TX}; }}
 QLabel#statusLabel[connected="false"] {{ color: {FG_DIM}; background: {BG_MAIN}; }}
+QLabel#busErrorLabel {{ border-radius: 4px; padding: 4px 8px; font-weight: 600; }}
+QLabel#busErrorLabel[severity="error"] {{ color: {FG_ERROR}; background: {BG_ERROR}; }}
+QLabel#busErrorLabel[severity="warning"] {{ color: {LOAD_MID}; background: {BG_MAIN}; }}
+QLabel#busErrorLabel[severity="ok"] {{ color: {FG_ACCENT}; background: {BG_TX}; }}
 QLabel#busLoad {{ color: {LOAD_LOW}; font-weight: 600; }}
 QLabel#busLoad[level="mid"] {{ color: {LOAD_MID}; }}
 QLabel#busLoad[level="high"] {{ color: {LOAD_HIGH}; }}
+QLabel#errorStatLabel {{ border-radius: 4px; padding: 2px 7px; font-weight: 600; }}
+QLabel#errorStatLabel[level="none"] {{ color: {FG_DIM}; background: transparent; font-weight: 400; }}
+QLabel#errorStatLabel[level="warn"] {{ color: {LOAD_MID}; background: {BG_MAIN}; }}
+QLabel#errorStatLabel[level="error"] {{ color: {FG_ERROR}; background: {BG_ERROR}; }}
 QProgressBar {{ border: 1px solid {BORDER}; border-radius: 4px; background: {BG_MAIN}; text-align: center; min-height: 18px; }}
 QProgressBar::chunk {{ background: {PROGRESS}; border-radius: 3px; }}
 QPlainTextEdit, QTextEdit {{ background: {BG_CARD}; color: {FG_TEXT}; border: 1px solid {BORDER}; border-radius: 5px; selection-background-color: {BG_SELECT}; selection-color: {SELECT_TEXT}; }}
